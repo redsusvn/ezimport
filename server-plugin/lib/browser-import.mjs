@@ -523,21 +523,53 @@ function createApostateDriver({ profileDir }) {
                 async readCharPage() {
                     const cur = getActivePage();
                     if (!cur) throw new Error('Browser window was closed.');
-                    const anyChatBtn = cur.locator('button').filter({ hasText: /^(?:start a new chat|chat with |continue latest chat)/i }).first();
-                    await anyChatBtn.waitFor({ state: 'visible', timeout: 20_000 });
-                    return await cur.evaluate(() => {
-                        const nameEl = document.querySelector('h2.chakra-heading') || document.querySelector('h1, h2');
-                        const avEl = document.querySelector('.character-card-flex-avatar img.avatar-image') || document.querySelector('img[src*="bot-avatars"]');
-                        const creatorEl = document.querySelector('.character-card-creator-box a[href*="/profiles/"]');
-                        const bodyText = document.body?.innerText || '';
-                        const proxyDisallowed = /proxy not allowed|proxies? (?:are |is )?not allowed/i.test(bodyText);
-                        return {
-                            name: (nameEl?.innerText || '').trim(),
-                            avatarUrl: avEl?.src || '',
-                            creator: (creatorEl?.innerText || '').trim(),
-                            proxyAllowed: !proxyDisallowed,
-                        };
-                    });
+
+                    const deadline = Date.now() + 20_000;
+                    while (Date.now() < deadline) {
+                        const probe = await cur.evaluate(() => {
+                            const title = document.title || '';
+                            const bodyText = (document.body?.innerText || '').slice(0, 1500);
+                            if (/404|not found/i.test(title) || /can not find this character|deleted or set to private|page not found/i.test(bodyText)) {
+                                return { state: 'not_found' };
+                            }
+                            if (/^\/login/i.test(location.pathname || '')) {
+                                return { state: 'login_required' };
+                            }
+                            const hasChatBtn = Array.from(document.querySelectorAll('button')).some(b =>
+                                /^(?:start a new chat|chat with |continue latest chat)/i.test((b.innerText || '').trim())
+                            );
+                            if (!hasChatBtn) return { state: 'loading' };
+                            const nameEl = document.querySelector('h2.chakra-heading') || document.querySelector('h1, h2');
+                            const avEl = document.querySelector('.character-card-flex-avatar img.avatar-image') || document.querySelector('img[src*="bot-avatars"]');
+                            const creatorEl = document.querySelector('.character-card-creator-box a[href*="/profiles/"]');
+                            const fullText = document.body?.innerText || '';
+                            const proxyDisallowed = /proxy not allowed|proxies? (?:are |is )?not allowed/i.test(fullText);
+                            return {
+                                state: 'ready',
+                                name: (nameEl?.innerText || '').trim(),
+                                avatarUrl: avEl?.src || '',
+                                creator: (creatorEl?.innerText || '').trim(),
+                                proxyAllowed: !proxyDisallowed,
+                            };
+                        }).catch(() => ({ state: 'loading' }));
+
+                        if (probe.state === 'not_found') {
+                            throw new Error('Character not found on JanitorAI (404) — it may have been deleted or set to private by the creator.');
+                        }
+                        if (probe.state === 'login_required') {
+                            throw new Error('JanitorAI redirected to login for this character (may require Limitless/18+ account access).');
+                        }
+                        if (probe.state === 'ready') {
+                            return {
+                                name: probe.name,
+                                avatarUrl: probe.avatarUrl,
+                                creator: probe.creator,
+                                proxyAllowed: probe.proxyAllowed,
+                            };
+                        }
+                        await sleep(400);
+                    }
+                    throw new Error('Timed out loading the character page on JanitorAI (Chat button did not appear within 20s).');
                 },
 
                 async startNewChat() {
