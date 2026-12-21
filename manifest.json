@@ -1,0 +1,9 @@
+{
+    "display_name": "ezimport",
+    "description": "Discover AI characters across Chub.ai, CharaVault, HuggingFace & JanitorAI, import directly into SillyTavern to chat, and auto-import full JanitorAI prompts via Patchright or cloudflared.",
+    "loading_order": 20,
+    "js": "index.js",
+    "css": "style.css",
+    "author": "ezimport",
+    "version": "1.1.0"
+}

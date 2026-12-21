@@ -1,0 +1,11 @@
+{
+  "name": "sillytavern-ezimport",
+  "version": "1.1.0",
+  "description": "SillyTavern Server Plugin for ezimport (Multi-source Character Discover + Patchright JanitorAI Auto Import + Cloudflared Proxy)",
+  "type": "module",
+  "main": "index.mjs",
+  "dependencies": {
+    "@heretic-tech/apostate": "^0.5.1",
+    "patchright": "^1.66.1"
+  }
+}
