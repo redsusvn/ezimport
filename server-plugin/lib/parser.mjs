@@ -253,21 +253,29 @@ export function parseJanitorCapturePayload(body, fallbackName = '', meta = null)
 
     const STOP_NAMES = new Set(['the', 'and', 'you', 'your', 'user', 'name', 'char', 'this', 'that', 'with', 'from', 'they', 'them', 'she', 'her', 'his', 'him']);
     const normalizeUser = (text) => {
-        if (!text || !detectedUserName || detectedUserName.length < 2) return text;
-        if (STOP_NAMES.has(detectedUserName.toLowerCase())) return text;
+        if (!text) return text;
+        let out = String(text).replace(/__EZ_USER__/g, '{{user}}');
+        if (!detectedUserName || detectedUserName.length < 2 || detectedUserName === '__EZ_USER__') return out;
+        if (STOP_NAMES.has(detectedUserName.toLowerCase())) return out;
         const re = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExpLit(detectedUserName)}(?![A-Za-z0-9_])`, 'g');
-        return text.replace(re, '{{user}}');
+        return out.replace(re, '{{user}}');
     };
 
     persona = normalizeUser(persona);
     scenario = normalizeUser(scenario);
     examples = normalizeUser(examples);
-    const greeting = normalizeUser(assistantRaw);
+    const metaFirstMsg = typeof meta?.first_message === 'string' ? meta.first_message.trim() : '';
+    const greeting = normalizeUser(assistantRaw || metaFirstMsg);
     const extraSys = normalizeUser(remainingSys.replace(/\n{3,}/g, '\n\n').trim());
+    const altGreetings = Array.isArray(meta?.alternate_greetings)
+        ? meta.alternate_greetings
+            .map(g => normalizeUser(String(g || '').trim()))
+            .filter(g => g && g !== greeting)
+        : [];
 
     const finalName = charName || 'JanitorAI Character';
     const description = persona || normalizeUser(sysRaw);
-    const creatorNotes = meta?.description_plain ? String(meta.description_plain).slice(0, 2000) : 'Imported from JanitorAI via ezimport cloudflared proxy.';
+    const creatorNotes = meta?.description_plain ? String(meta.description_plain).slice(0, 2000) : 'Imported from JanitorAI via ezimport.';
     const tags = Array.isArray(meta?.topics) ? meta.topics : ['JanitorAI'];
 
     const card = buildV2Card({
@@ -276,6 +284,7 @@ export function parseJanitorCapturePayload(body, fallbackName = '', meta = null)
         personality: '',
         scenario,
         first_mes: greeting || `*${finalName} turns toward you.* "Hello, {{user}}."`,
+        alternate_greetings: altGreetings,
         mes_example: examples,
         system_prompt: extraSys,
         creator_notes: creatorNotes,
@@ -288,11 +297,12 @@ export function parseJanitorCapturePayload(body, fallbackName = '', meta = null)
     return {
         isPing: false,
         charName: finalName,
-        detectedUserName,
+        detectedUserName: detectedUserName === '__EZ_USER__' ? '' : detectedUserName,
         persona,
         scenario,
         examples,
         greeting,
+        alternateGreetings: altGreetings,
         extraSys,
         postHistory: '',
         card,

@@ -190,13 +190,17 @@ export async function startSshFallbackTunnel(localPort, { spawnFn = spawn, timeo
     };
 }
 
+let cloudflaredRateLimitedUntil = 0;
+
 export async function startQuickTunnel(localPort, { binDir = '', cloudflaredPath = null, spawnFn = spawn, timeoutMs = 25_000, allowSshFallback = true } = {}) {
     const cfBin = cloudflaredPath || findCloudflared(binDir).path;
-    if (!cfBin) {
+    if (!cfBin || (allowSshFallback && spawnFn === spawn && Date.now() < cloudflaredRateLimitedUntil)) {
         if (allowSshFallback && spawnFn === spawn) {
             return await startSshFallbackTunnel(localPort, { spawnFn });
         }
-        throw new Error('cloudflared is not installed yet. Click "Install cloudflared" or "1-Click Install Missing" first.');
+        if (!cfBin) {
+            throw new Error('cloudflared is not installed yet. Click "Install cloudflared" or "1-Click Install Missing" first.');
+        }
     }
 
     let proc = null;
@@ -254,6 +258,7 @@ export async function startQuickTunnel(localPort, { binDir = '', cloudflaredPath
                     settled = true;
                     clearTimeout(timer);
                     if (/429 Too Many Requests|error code:\s*1015/i.test(logs)) {
+                        cloudflaredRateLimitedUntil = Date.now() + 5 * 60_000;
                         reject(new Error('Cloudflare Quick Tunnel rate-limited (429 Too Many Requests). Please wait ~60 seconds and try again.'));
                     } else {
                         reject(new Error(`cloudflared exited early (code ${code}). ${logs.slice(-240)}`));

@@ -23,12 +23,11 @@
   - **Smart Visible/Headless Handoff:**
     - Runs completely silently in headless mode when your JanitorAI or Saucepan.ai session is active.
     - Only opens a visible browser window when you need to log in (or complete a verification prompt); once login is detected, cookies are flushed cleanly, the window hides automatically, and the session is verified in headless mode.
-  - **JanitorAI Localhost Flow (with Automatic Tunnel Fallback):**
-    1. Starts the local capture server (`http://127.0.0.1:<random_port>/v1/chat/completions`) **in parallel** with headless Apostate startup & session check (shows **`Account Ready`** without exposing usernames).
-    2. Opens the character page and starts a brand-new chat (`Start a new chat` / `Chat with ...`).
-    3. Configures temporary proxy `ezimport-temp` pointing to `127.0.0.1` (with Private Network CORS + CDP CSP bypass), saves, reloads, and sends a message to capture Persona, Scenario, Example Dialogs, System Prompt, and First Message (restoring your user persona name to `{{user}}`).
-    4. If `127.0.0.1` localhost capture is blocked or times out, **automatically falls back to a temporary HTTPS tunnel (`cloudflared` → `localhost.run` SSH)**, updates `ezimport-temp`, and completes the capture seamlessly.
-    5. **Automatically deletes `ezimport-temp`**, restores your previous proxy/provider, and stops any fallback tunnel before importing into SillyTavern.
+  - **JanitorAI Direct Capture Flow (No Localhost Proxy, No `cloudflared`, ~3–4 Seconds):**
+    1. Launches headless Apostate with standard web security (no `--disable-web-security` needed) and reads your active JanitorAI session.
+    2. Directly fetches character metadata (`/hampter/characters/<id>`) and grabs the complete assembled definition directly from JanitorAI's `/generateAlpha` response (or open definition if visible) **without starting a localhost server, without `cloudflared`, and without ever touching your JanitorAI proxy settings**.
+    3. Fetches the original `first_message` and **all alternate greetings (`first_messages`)** cleanly (reusing an existing chat if present, or creating and immediately deleting a throwaway chat via `DELETE /hampter/chats/<id>`), restoring `{{user}}` losslessly.
+    4. Automatically falls back to the localhost (`127.0.0.1`) → HTTPS tunnel proxy flow only if JanitorAI ever changes to server-side proxy mode.
   - **Saucepan.ai Fast-Path Automated Flow (Parallel Tunnel + Auto-Cleanup):**
     1. Runs an instant pre-flight check to reject creator-locked (`vetted_only`) companions in under 1 second instead of making you wait.
     2. Checks your saved Saucepan.ai session **in parallel** with starting the local capture server + temporary HTTPS tunnel (`cloudflared` primary, with automatic zero-install **`localhost.run` SSH fallback** if Cloudflare returns `429 Too Many Requests` or `cloudflared` is missing).

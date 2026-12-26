@@ -364,8 +364,8 @@ function buildModalHtml() {
             <div class="ez-box">
               <h3><i class="fa-solid fa-circle-info"></i> How Auto Import Works</h3>
               <ol style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.55;opacity:0.88;">
-                <li><strong>JanitorAI:</strong> Checks session in headless Apostate → starts new chat → sets temp <code>127.0.0.1</code> proxy (no cloudflared) → captures full definition → deletes <code>ezimport-temp</code>.</li>
-                <li><strong>Saucepan.ai:</strong> Checks session → starts a temporary <code>cloudflared</code> tunnel → adds <code>ezimport-temp</code> in <code>/settings/providers</code> → starts a <strong>new chat</strong> → picks <code>ezimport-temp</code> from the chat model selector → captures description, system prompt &amp; greeting → <strong>deletes provider &amp; stops cloudflared</strong>.</li>
+                <li><strong>JanitorAI:</strong> Checks session in headless Apostate → directly grabs full definition, scenario, examples &amp; all alternate greetings from JanitorAI's API (<strong>no localhost proxy, no cloudflared, never touches your proxy settings</strong>; auto-falls back if needed).</li>
+                <li><strong>Saucepan.ai:</strong> Checks session &amp; starts temporary tunnel in parallel (<code>cloudflared</code> with automatic <code>localhost.run</code> fallback) → fast REST API capture of full description, system prompt &amp; greeting → <strong>deletes temp provider, temp chat &amp; tunnel automatically</strong>.</li>
                 <li>If not logged in → opens a visible Apostate window for you to sign in, saves cookies cleanly, then auto-hides and continues in the background.</li>
               </ol>
             </div>

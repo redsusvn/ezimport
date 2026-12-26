@@ -410,3 +410,58 @@ test('BrowserAutoImporter imports Saucepan.ai companion via cloudflared tunnel, 
     assert.ok(actions.some(a => a[0] === 'selectSaucepanModel' && a[1] === 'ezimport-temp'));
     assert.ok(actions.some(a => a[0] === 'deleteSaucepanProvider' && a[1] === 'ezimport-temp'));
 });
+
+test('BrowserAutoImporter directly grabs JanitorAI definition via /generateAlpha without localhost proxy or proxy edits', async () => {
+    const actions = [];
+    const directDriver = {
+        _supportsDirectJanitor: true,
+        async launch({ headless, disableWebSecurity }) {
+            actions.push(['launch', headless, disableWebSecurity]);
+            return {
+                async captureJanitorDirect({ charId }) {
+                    actions.push(['captureJanitorDirect', charId]);
+                    return {
+                        ok: true,
+                        charMeta: {
+                            name: 'THE FUCKROOMS',
+                            creator: '@Androski',
+                            avatarUrl: 'https://ella.janitorai.com/bot-avatars/abc.webp',
+                            descriptionHtml: '<p>A liminal RPG sandbox.</p>',
+                            topics: ['RPG', 'Horror'],
+                            allowProxy: true,
+                            showDefinition: false,
+                        },
+                        payload: {
+                            messages: [
+                                {
+                                    role: 'system',
+                                    content: "<THE FUCKROOMS's Persona>An endless liminal maze trapping __EZ_USER__.</THE FUCKROOMS's Persona>\n<Scenario>__EZ_USER__ just noclipped into Level 0.</Scenario>\n<example_dialogs>__EZ_USER__: Hello?\nBot: The lights buzz.</example_dialogs>",
+                                },
+                                { role: 'user', content: 'hi' },
+                            ],
+                        },
+                        firstMessage: 'Welcome to Level 0, {{user}}.',
+                        alternateGreetings: ['Welcome to Level 0, {{user}}.', 'Alternate start in Level 1, __EZ_USER__.', 'Alternate start in Level 2.'],
+                    };
+                },
+                async configureTempProxy() { throw new Error('Must NOT touch proxy settings in direct capture mode!'); },
+                async close() { actions.push(['close']); },
+            };
+        },
+    };
+
+    const importer = createBrowserAutoImporter({ driver: directDriver, settleAfterLoginMs: 0 });
+    const res = await importer.startImport({
+        url: 'https://janitorai.com/characters/22b33843-36ce-43a6-ac2d-e4c2a75f49ea_character-the-fuckrooms',
+    });
+
+    assert.equal(res.status, 'done');
+    assert.equal(res.capturedCard.data.name, 'THE FUCKROOMS');
+    assert.equal(res.capturedCard.data.description, 'An endless liminal maze trapping {{user}}.');
+    assert.equal(res.capturedCard.data.scenario, '{{user}} just noclipped into Level 0.');
+    assert.equal(res.capturedCard.data.mes_example, '{{user}}: Hello?\nBot: The lights buzz.');
+    assert.equal(res.capturedCard.data.first_mes, 'Welcome to Level 0, {{user}}.');
+    assert.deepEqual(res.capturedCard.data.alternate_greetings, ['Alternate start in Level 1, {{user}}.', 'Alternate start in Level 2.']);
+    assert.equal(res.capturedCard.data.creator_notes, 'A liminal RPG sandbox.');
+    assert.deepEqual(actions[0], ['launch', true, false], 'Direct capture must launch with standard web security (no --disable-web-security)');
+});

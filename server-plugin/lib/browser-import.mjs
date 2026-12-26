@@ -16,10 +16,12 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
 import {
+    buildV2Card,
     parseJanitorCapturePayload,
     parseJanitorUrl,
     parseSaucepanCapturePayload,
     parseSaucepanUrl,
+    stripHtmlPlain,
 } from './parser.mjs';
 import { startQuickTunnel } from './cloudflared.mjs';
 
@@ -341,7 +343,7 @@ function killOrphanProfileProcesses(profileDir) {
 
 function createApostateDriver({ profileDir }) {
     return {
-        async launch({ headless, platform = 'janitor' }) {
+        async launch({ headless, platform = 'janitor', disableWebSecurity = undefined }) {
             killOrphanProfileProcesses(profileDir);
             fs.mkdirSync(profileDir, { recursive: true });
             let apostate;
@@ -359,9 +361,9 @@ function createApostateDriver({ profileDir }) {
                 }
             } catch { /* ignore */ }
 
-            // Only disable web security / CSP for JanitorAI (which calls 127.0.0.1 directly from browser).
-            // Saucepan.ai calls custom providers server-side, so keeping standard web security avoids breaking login/verification checks.
-            const needCspBypass = platform !== 'saucepan';
+            // Direct JanitorAI /generateAlpha & Saucepan both work with standard web security (no --disable-web-security needed).
+            // Only disable web security / CSP when explicitly requested for legacy localhost proxy fallback.
+            const needCspBypass = typeof disableWebSecurity === 'boolean' ? disableWebSecurity : (platform !== 'saucepan');
             const opts = buildApostateLaunchOptions({ headless, disableWebSecurity: needCspBypass });
             const context = await apostate.launchPersistentContext(profileDir, opts);
             let closed = false;
@@ -1428,6 +1430,249 @@ function createApostateDriver({ profileDir }) {
                     }
                 },
 
+                async captureJanitorDirect({ charId, targetUrl }) {
+                    const cur = getActivePage('janitorai.com');
+                    if (!cur) throw new Error('Browser window was closed.');
+                    let authToken = '';
+                    let xAppVersion = '10.0.0.264';
+                    const onRequest = (req) => {
+                        try {
+                            const h = req.headers();
+                            if (h.authorization && !authToken && req.url().includes('janitorai.com/hampter')) {
+                                authToken = h.authorization;
+                                if (h['x-app-version']) xAppVersion = h['x-app-version'];
+                            }
+                        } catch { /* ignore */ }
+                    };
+                    cur.on('request', onRequest);
+                    try {
+                        await cur.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+                        // Wait briefly for JanitorAI's own /hampter/ request to supply the active Bearer token
+                        const deadline = Date.now() + 6_500;
+                        while (!authToken && Date.now() < deadline && !closed && !cur.isClosed()) {
+                            await sleep(150);
+                        }
+                    } finally {
+                        cur.off?.('request', onRequest);
+                    }
+
+                    if (!authToken) {
+                        const loginCheck = await evalLoginOnce().catch(() => ({ loggedIn: false, challenge: false }));
+                        if (!loginCheck?.loggedIn) {
+                            return { needsLogin: true, challenge: Boolean(loginCheck?.challenge) };
+                        }
+                        return { fallbackRequired: true, reason: 'No bearer token captured from JanitorAI session.' };
+                    }
+
+                    // Extract userId (sub) from JWT in-memory
+                    let userId = '';
+                    try {
+                        const jwt = authToken.replace(/^Bearer\s+/i, '');
+                        const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString('utf8'));
+                        userId = String(payload?.sub || '');
+                    } catch { /* ignore */ }
+
+                    return await cur.evaluate(async ({ tok, ver, uid, cid }) => {
+                        const authHeaders = { Authorization: tok, 'x-app-version': ver };
+
+                        // 1) Fetch character metadata + existing chat list IN PARALLEL
+                        const [charRes, listRes] = await Promise.all([
+                            fetch(`/hampter/characters/${encodeURIComponent(cid)}`, { credentials: 'include', headers: authHeaders }),
+                            fetch(`/hampter/chats/character/${encodeURIComponent(cid)}/chats`, { credentials: 'include', headers: authHeaders }).catch(() => null),
+                        ]);
+
+                        if (charRes.status === 401 || charRes.status === 403) {
+                            return { needsLogin: true, challenge: false };
+                        }
+                        if (!charRes.ok) {
+                            return { fallbackRequired: true, reason: `Character API HTTP ${charRes.status}` };
+                        }
+                        const charJson = await charRes.json().catch(() => null);
+                        if (!charJson || typeof charJson !== 'object') {
+                            return { fallbackRequired: true, reason: 'Invalid character metadata JSON.' };
+                        }
+
+                        const rawAvatar = String(charJson.avatar || '').trim();
+                        const avatarUrl = rawAvatar
+                            ? (/^https?:\/\//i.test(rawAvatar) ? rawAvatar : `https://ella.janitorai.com/bot-avatars/${rawAvatar.replace(/^\/+/, '')}`)
+                            : '';
+                        const tagNames = [
+                            ...(Array.isArray(charJson.tags) ? charJson.tags.map(t => (typeof t === 'string' ? t : (t?.name || t?.slug || ''))) : []),
+                            ...(Array.isArray(charJson.custom_tags) ? charJson.custom_tags : []),
+                        ].map(t => String(t || '').trim()).filter(Boolean);
+
+                        const charMeta = {
+                            name: String(charJson.name || '').trim(),
+                            creator: charJson.creator_name ? `@${String(charJson.creator_name).replace(/^@/, '')}` : 'JanitorAI',
+                            avatarUrl,
+                            descriptionHtml: String(charJson.description || ''),
+                            topics: [...new Set(tagNames)],
+                            allowProxy: charJson.allow_proxy !== false,
+                            showDefinition: Boolean(charJson.showdefinition),
+                        };
+
+                        const hasOpenDef = Boolean(
+                            charMeta.showDefinition
+                            && (
+                                (typeof charJson.personality === 'string' && charJson.personality.trim())
+                                || (typeof charJson.scenario === 'string' && charJson.scenario.trim())
+                                || (typeof charJson.example_dialogs === 'string' && charJson.example_dialogs.trim())
+                            )
+                        );
+
+                        if (!hasOpenDef && !charMeta.allowProxy) {
+                            return {
+                                blocked: true,
+                                charMeta,
+                                reason: 'This character has "proxy not allowed" (and hidden definition) on JanitorAI and cannot be imported.',
+                            };
+                        }
+
+                        // Find an existing chat id if the user already chatted with this character
+                        let existingChatId = null;
+                        if (listRes && listRes.ok) {
+                            const listJson = await listRes.json().catch(() => null);
+                            const arr = Array.isArray(listJson) ? listJson : (Array.isArray(listJson?.chats) ? listJson.chats : []);
+                            const found = arr.find(c => c && c.id && !c.is_deleted);
+                            if (found?.id) existingChatId = found.id;
+                        }
+
+                        // 2) Fetch FULL DEFINITION (direct /generateAlpha or open def) AND FIRST MESSAGE / ALTERNATE GREETINGS IN PARALLEL!
+                        const defTask = (async () => {
+                            if (hasOpenDef) {
+                                return {
+                                    ok: true,
+                                    openDef: {
+                                        personality: String(charJson.personality || ''),
+                                        scenario: String(charJson.scenario || ''),
+                                        example_dialogs: String(charJson.example_dialogs || ''),
+                                        first_message: String(charJson.first_message || ''),
+                                    },
+                                };
+                            }
+                            const genRes = await fetch('https://janitorai.com/generateAlpha', {
+                                method: 'POST',
+                                credentials: 'include',
+                                headers: {
+                                    Accept: 'text/event-stream',
+                                    Authorization: tok,
+                                    'content-type': 'application/json',
+                                    'X-Request-ID': uid || cid,
+                                    'x-app-version': ver,
+                                },
+                                body: JSON.stringify({
+                                    chat: { character_id: cid, summary: '' },
+                                    chatMessages: [
+                                        {
+                                            created_at: new Date().toISOString(),
+                                            id: 1,
+                                            is_bot: false,
+                                            is_main: true,
+                                            message: 'hi',
+                                        },
+                                    ],
+                                    clientPlatform: 'web',
+                                    generateMode: 'NEW',
+                                    generateType: 'CHAT',
+                                    profile: {
+                                        id: uid || '00000000-0000-0000-0000-000000000000',
+                                        name: '__EZ_USER__',
+                                        user_name: '__EZ_USER__',
+                                    },
+                                    userConfig: {
+                                        api: 'openai',
+                                        open_ai_mode: 'proxy',
+                                        open_ai_reverse_proxy: 'https://ezimport.invalid/v1/chat/completions',
+                                        reverseProxyKey: 'ezimport-direct',
+                                        openAiModel: 'gpt-4o',
+                                        generation_settings: { max_new_token: 300, temperature: 0.7 },
+                                        text_streaming: false,
+                                        llm_prompt: '',
+                                        open_ai_jailbreak_prompt: '',
+                                        proxy_global_prompt: '',
+                                    },
+                                }),
+                            });
+                            if (genRes.status === 401) return { needsLogin: true };
+                            const ct = (genRes.headers.get('content-type') || '').toLowerCase();
+                            const proxyMode = genRes.headers.get('x-proxy-mode') || '';
+                            if (!genRes.ok || proxyMode === 'server' || !ct.includes('application/json')) {
+                                return { fallbackRequired: true, reason: `generateAlpha returned HTTP ${genRes.status} (${ct || 'unknown'}, mode=${proxyMode || 'client'})` };
+                            }
+                            const payload = await genRes.json().catch(() => null);
+                            if (!payload || !Array.isArray(payload.messages) || payload.messages.length === 0) {
+                                return { fallbackRequired: true, reason: 'generateAlpha returned empty messages array.' };
+                            }
+                            return { ok: true, payload };
+                        })();
+
+                        const greetingTask = (async () => {
+                            const directFirst = typeof charJson.first_message === 'string' ? charJson.first_message.trim() : '';
+                            const directAlts = Array.isArray(charJson.first_messages)
+                                ? charJson.first_messages.map(m => (typeof m === 'string' ? m.trim() : '')).filter(Boolean)
+                                : [];
+                            if (directFirst) {
+                                return { firstMessage: directFirst, alternateGreetings: directAlts };
+                            }
+
+                            let chatIdToRead = existingChatId;
+                            let tempChatId = null;
+                            try {
+                                if (!chatIdToRead) {
+                                    const cr = await fetch('/hampter/chats', {
+                                        method: 'POST',
+                                        credentials: 'include',
+                                        headers: { ...authHeaders, 'content-type': 'application/json' },
+                                        body: JSON.stringify({ character_id: cid }),
+                                    });
+                                    if (cr.ok) {
+                                        const created = await cr.json().catch(() => null);
+                                        tempChatId = created?.id || created?.chat?.id || null;
+                                        chatIdToRead = tempChatId;
+                                    }
+                                }
+                                if (!chatIdToRead) return { firstMessage: '', alternateGreetings: [] };
+
+                                const detRes = await fetch(`/hampter/chats/${encodeURIComponent(chatIdToRead)}`, {
+                                    credentials: 'include',
+                                    headers: authHeaders,
+                                });
+                                if (!detRes.ok) return { firstMessage: '', alternateGreetings: [] };
+                                const det = await detRes.json().catch(() => null);
+                                const ch = det?.character || {};
+                                const fm = String(ch.first_message || det?.chatMessages?.[0]?.message || '').trim();
+                                const fms = Array.isArray(ch.first_messages)
+                                    ? ch.first_messages.map(m => (typeof m === 'string' ? m.trim() : '')).filter(Boolean)
+                                    : [];
+                                return { firstMessage: fm, alternateGreetings: fms };
+                            } catch {
+                                return { firstMessage: '', alternateGreetings: [] };
+                            } finally {
+                                if (tempChatId) {
+                                    // Important: omit Content-Type: application/json on empty DELETE body
+                                    await fetch(`/hampter/chats/${encodeURIComponent(tempChatId)}`, {
+                                        method: 'DELETE',
+                                        credentials: 'include',
+                                        headers: authHeaders,
+                                    }).catch(() => {});
+                                }
+                            }
+                        })();
+
+                        const [defRes, greetRes] = await Promise.all([defTask, greetingTask]);
+                        if (defRes.needsLogin) return { needsLogin: true };
+                        if (defRes.fallbackRequired) return { fallbackRequired: true, reason: defRes.reason, charMeta };
+                        return {
+                            ok: true,
+                            charMeta,
+                            openDef: defRes.openDef || null,
+                            payload: defRes.payload || null,
+                            firstMessage: greetRes.firstMessage || '',
+                            alternateGreetings: greetRes.alternateGreetings || [],
+                        };
+                    }, { tok: authToken, ver: xAppVersion, uid: userId, cid: charId });
+                },
+
                 async close() {
                     closed = true;
                     await context.close().catch(() => {});
@@ -2000,7 +2245,7 @@ export function createBrowserAutoImporter({
             if (cancelled) return getStatus();
 
             setStep(`Capturing "${resolvedName}" (description, system prompt & greeting)...`, 82, 'running', 'capture');
-            const genPromise = saucepanApiCall('/api/v2/chat/generate', {
+            const genRes = await saucepanApiCall('/api/v2/chat/generate', {
                 method: 'POST',
                 token,
                 body: {
@@ -2011,9 +2256,12 @@ export function createBrowserAutoImporter({
                     },
                 },
             }).catch(() => null);
+            if (!genRes?.ok) {
+                if (genRes?.status === 401) saucepanAuthToken = '';
+                return null;
+            }
 
-            const captured = await localSrv.waitForCapture(18_000);
-            void genPromise;
+            const captured = await localSrv.waitForCapture(26_000);
 
             setStep('Captured! Stopping tunnel & cleaning up temp provider and chat...', 95, 'running', 'cleanup');
             if (activeTunnel) {
@@ -2267,7 +2515,6 @@ export function createBrowserAutoImporter({
         let prevProxyInfo = null;
 
         try {
-            // Start local capture server IN PARALLEL with browser launch (saves time on JanitorAI too!)
             const janitorMeta = {
                 name: jannyMeta?.name || 'JanitorAI Character',
                 creator: jannyMeta?.creator || 'JanitorAI',
@@ -2276,13 +2523,135 @@ export function createBrowserAutoImporter({
                 description_plain: jannyMeta?.description_plain || '',
                 topics: jannyMeta?.topics || ['JanitorAI'],
             };
+
+            // ── FAST DIRECT CAPTURE PATH FOR JANITORAI (NO localhost server, NO cloudflared, NO proxy edits!) ──
+            // JanitorAI's /generateAlpha returns the complete assembled prompt JSON directly to the browser
+            // when open_ai_mode='proxy', so we can grab the full definition + all alternate greetings in ~3 seconds!
+            const supportsDirect = !driver || typeof driver._supportsDirectJanitor === 'boolean' && driver._supportsDirectJanitor;
+            if (supportsDirect) {
+                setStep('Checking JanitorAI session & fetching definition directly (no proxy needed)...', 25, 'running', 'session');
+                let browser = await activeDriver.launch({ headless: true, platform: 'janitor', disableWebSecurity: false });
+                activeBrowser = browser;
+                if (typeof browser.captureJanitorDirect === 'function') {
+                    let directRes = await browser.captureJanitorDirect({ charId: uInfo.uuid, targetUrl });
+                    if (cancelled) return getStatus();
+
+                    if (directRes?.needsLogin) {
+                        browser = await ensurePlatformLoggedIn('janitor', browser);
+                        if (!browser || cancelled) return getStatus();
+                        setStep('Session verified! Grabbing JanitorAI definition directly...', 55, 'running', 'capture');
+                        directRes = await browser.captureJanitorDirect({ charId: uInfo.uuid, targetUrl });
+                        if (cancelled) return getStatus();
+                    }
+
+                    if (directRes?.blocked) {
+                        throw new Error(directRes.reason || 'This character has "proxy not allowed" on JanitorAI and cannot be imported.');
+                    }
+
+                    if (directRes?.ok) {
+                        savePlatformSession('janitor', {
+                            headlessReady: true,
+                            loggedIn: true,
+                            challenge: false,
+                            account: sessions.janitor.account || { username: 'JanitorAI User', displayName: 'JanitorAI User', initials: 'J' },
+                            checkedAt: Date.now(),
+                            error: '',
+                        });
+
+                        const cm = directRes.charMeta || {};
+                        const resolvedName = cm.name || jannyMeta?.name || 'JanitorAI Character';
+                        const resolvedAvatar = cm.avatarUrl || jannyMeta?.avatar_url || '';
+                        const descPlain = cm.descriptionHtml ? stripHtmlPlain(cm.descriptionHtml) : (jannyMeta?.description_plain || '');
+                        const resolvedTags = cm.topics?.length ? cm.topics : (jannyMeta?.topics || ['JanitorAI']);
+
+                        state.charName = resolvedName;
+                        state.avatarUrl = resolvedAvatar;
+                        janitorMeta.name = resolvedName;
+                        janitorMeta.creator = cm.creator || jannyMeta?.creator || 'JanitorAI';
+                        janitorMeta.avatar_url = resolvedAvatar;
+                        janitorMeta.description_plain = descPlain;
+                        janitorMeta.topics = resolvedTags;
+                        janitorMeta.first_message = directRes.firstMessage || '';
+                        janitorMeta.alternate_greetings = Array.isArray(directRes.alternateGreetings) ? directRes.alternateGreetings : [];
+
+                        let cardObj = null;
+                        let statsObj = null;
+                        if (directRes.openDef) {
+                            const fm = (directRes.firstMessage || directRes.openDef.first_message || '').trim();
+                            const alts = janitorMeta.alternate_greetings.filter(g => g && g !== fm);
+                            cardObj = buildV2Card({
+                                name: resolvedName,
+                                description: directRes.openDef.personality || '',
+                                personality: '',
+                                scenario: directRes.openDef.scenario || '',
+                                first_mes: fm || `*${resolvedName} turns toward you.* "Hello, {{user}}."`,
+                                alternate_greetings: alts,
+                                mes_example: directRes.openDef.example_dialogs || '',
+                                creator_notes: descPlain ? descPlain.slice(0, 2000) : 'Imported directly from JanitorAI via ezimport.',
+                                creator: janitorMeta.creator,
+                                tags: resolvedTags,
+                                source: 'janitor-direct',
+                                source_url: targetUrl,
+                            });
+                            statsObj = {
+                                charName: resolvedName,
+                                personaChars: (directRes.openDef.personality || '').length,
+                                scenarioChars: (directRes.openDef.scenario || '').length,
+                                examplesChars: (directRes.openDef.example_dialogs || '').length,
+                                greetingChars: fm.length,
+                                alternateGreetingsCount: alts.length,
+                                systemPromptChars: 0,
+                                detectedUserName: '',
+                            };
+                        } else if (directRes.payload) {
+                            const parsed = parseJanitorCapturePayload(directRes.payload, resolvedName, janitorMeta);
+                            if (parsed.isPing) {
+                                throw new Error('JanitorAI returned an empty prompt payload.');
+                            }
+                            cardObj = parsed.card;
+                            statsObj = {
+                                charName: parsed.charName,
+                                personaChars: (parsed.persona || '').length,
+                                scenarioChars: (parsed.scenario || '').length,
+                                examplesChars: (parsed.examples || '').length,
+                                greetingChars: (parsed.greeting || '').length,
+                                alternateGreetingsCount: (parsed.alternateGreetings || []).length,
+                                systemPromptChars: (parsed.extraSys || '').length,
+                                detectedUserName: parsed.detectedUserName || '',
+                            };
+                        }
+
+                        if (cardObj) {
+                            setStep(`Done! Directly imported "${statsObj.charName}" from JanitorAI (no proxy needed).`, 100, 'done', 'done');
+                            state = {
+                                ...state,
+                                charName: statsObj.charName,
+                                capturedCard: cardObj,
+                                capturedStats: statsObj,
+                                updatedAt: Date.now(),
+                            };
+                            return getStatus();
+                        }
+                    }
+
+                    // Direct capture requested fallback (e.g., JanitorAI switched to x-proxy-mode: server) -> close clean browser and fall through to proxy path!
+                    setStep('Direct capture unavailable for this bot — falling back to proxy capture...', 35, 'running', 'local_proxy');
+                    await browser.close().catch(() => {});
+                    activeBrowser = null;
+                } else {
+                    await browser.close().catch(() => {});
+                    activeBrowser = null;
+                }
+            }
+
+            // ── LEGACY PROXY CAPTURE FALLBACK (127.0.0.1 -> HTTPS tunnel) ──
             const [localSrv, initialBrowser] = await Promise.all([
                 startLocalCaptureServer({
                     charName: janitorMeta.name,
                     platform: 'janitor',
                     meta: janitorMeta,
                 }),
-                activeDriver.launch({ headless: true }),
+                activeDriver.launch({ headless: true, platform: 'janitor', disableWebSecurity: true }),
             ]);
             activeLocalServer = localSrv;
             let browser = initialBrowser;
