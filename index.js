@@ -48,10 +48,22 @@ function authHeaders(json = true) {
     return json ? { ...hdrs, 'Content-Type': 'application/json' } : hdrs;
 }
 
+function buildApiError(res, data) {
+    const msg = data?.error || (res.status === 404
+        ? 'HTTP 404 — ezimport Server Plugin is not installed or not enabled yet. Install server-plugin/ into <SillyTavern>/plugins/ezimport/, set enableServerPlugins: true in config.yaml, and restart SillyTavern.'
+        : `HTTP ${res.status}`);
+    const err = new Error(msg);
+    err.status = res.status;
+    err.isPluginOffline404 = res.status === 404 && !data?.error;
+    err.manualGuide = data?.manualGuide || null;
+    err.manualGuides = Array.isArray(data?.manualGuides) ? data.manualGuides : null;
+    return err;
+}
+
 async function apiGet(path) {
     const res = await fetch(`${API_BASE}${path}`, { headers: authHeaders(false) });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) throw buildApiError(res, data);
     return data;
 }
 
@@ -62,7 +74,7 @@ async function apiPost(path, body = {}) {
         body: JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (!res.ok) throw buildApiError(res, data);
     return data;
 }
 
@@ -157,6 +169,7 @@ function buildModalHtml() {
           <button type="button" class="ez-btn ez-btn-primary ez-btn-sm" id="ez-res-cf-install">Install cloudflared</button>
         </div>
       </div>
+      <div id="ez-res-manual-guide" style="display:none;margin-top:10px;padding:12px;border-radius:10px;border:1px solid rgba(251,191,36,0.38);background:rgba(251,191,36,0.08);font-size:12px;line-height:1.55;"></div>
     </div>
 
     <div class="ez-body">
@@ -719,20 +732,91 @@ function renderResources(data) {
     }
 }
 
+function showManualInstallGuide({ type = 'plugin404', errorMessage = '', guides = [] } = {}) {
+    const drawer = document.getElementById('ez-res-drawer');
+    const box = document.getElementById('ez-res-manual-guide');
+    if (!box) return;
+    if (drawer) drawer.classList.add('ez-show');
+
+    const blocks = [];
+    if (type === 'plugin404') {
+        const extPathHint = EXTENSION_FOLDER || 'third-party/SillyTavern-ezimport';
+        blocks.push(`
+<div style="font-weight:700;color:#fcd34d;margin-bottom:6px;"><i class="fa-solid fa-triangle-exclamation"></i> HTTP 404 — Companion Server Plugin Not Installed / Not Enabled</div>
+<div style="opacity:0.9;margin-bottom:8px;">Installing via SillyTavern's Extensions menu only installs the UI part. To enable 1-click Browser &amp; cloudflared setup, Discover, and Auto Import, complete Step 2:</div>
+<ol style="margin:0 0 8px;padding-left:18px;">
+  <li><strong>1-Click Script (Easiest):</strong> Open <code>&lt;SillyTavern&gt;/data/default-user/extensions/${esc(extPathHint)}/</code> and run <code>install-server-plugin.bat</code> (Windows) or <code>./install-server-plugin.sh</code> (macOS/Linux).</li>
+  <li><strong>Or Manual Setup:</strong> Copy the <code>server-plugin/</code> folder inside that extension folder to <code>&lt;SillyTavern&gt;/plugins/ezimport/</code>, run <code>npm install --omit=dev</code> inside <code>plugins/ezimport/</code>, set <code>enableServerPlugins: true</code> in <code>config.yaml</code>, then <strong>restart SillyTavern</strong>.</li>
+</ol>
+<div style="display:flex;gap:8px;flex-wrap:wrap;">
+  <button type="button" class="ez-btn ez-btn-sm" data-ez-copy-cmd="cd plugins/ezimport && npm install --omit=dev"><i class="fa-regular fa-copy"></i> Copy npm install cmd</button>
+  <button type="button" class="ez-btn ez-btn-sm" data-ez-copy-cmd="enableServerPlugins: true"><i class="fa-regular fa-copy"></i> Copy config.yaml line</button>
+</div>`);
+    } else {
+        const list = Array.isArray(guides) && guides.length ? guides : [
+            {
+                title: type === 'cloudflared' ? 'Manual cloudflared Installation' : 'Manual Browser Setup (Apostate / Patchright)',
+                releaseUrl: type === 'cloudflared'
+                    ? 'https://github.com/cloudflare/cloudflared/releases/latest'
+                    : 'https://github.com/heretic-tech/apostate/releases',
+                command: type === 'cloudflared'
+                    ? 'winget install --id Cloudflare.cloudflared'
+                    : 'cd plugins/ezimport && npm install && npx patchright install chromium',
+                note: type === 'cloudflared'
+                    ? 'Download the binary for your OS from GitHub Releases and place it in plugins/ezimport/bin/cloudflared.exe (or cloudflared), OR rely on the built-in SSH fallback.'
+                    : 'If Apostate binary download fails (404 / unsupported OS), installing Patchright Chromium or having Google Chrome / Edge installed lets ezimport fall back automatically.',
+            },
+        ];
+        if (errorMessage) {
+            blocks.push(`<div style="color:#fca5a5;font-weight:700;margin-bottom:6px;"><i class="fa-solid fa-circle-xmark"></i> ${esc(errorMessage)}</div>`);
+        }
+        for (const g of list) {
+            blocks.push(`
+<div style="padding:8px 10px;border-radius:8px;background:rgba(0,0,0,0.22);margin-top:6px;">
+  <div style="font-weight:700;color:#fcd34d;margin-bottom:4px;">${esc(g.title || 'Manual Install Guide')}</div>
+  ${g.command ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0;"><code style="word-break:break-all;">${esc(g.command)}</code><button type="button" class="ez-btn ez-btn-sm" data-ez-copy-cmd="${esc(g.command)}"><i class="fa-regular fa-copy"></i> Copy</button></div>` : ''}
+  ${g.targetPath ? `<div style="opacity:0.85;font-size:11.5px;">Or drop the downloaded binary at: <code>${esc(g.targetPath)}</code></div>` : ''}
+  ${g.releaseUrl ? `<div style="margin-top:4px;"><a href="${esc(g.releaseUrl)}" target="_blank" rel="noopener noreferrer" style="color:#93c5fd;text-decoration:underline;">Open Official GitHub Releases ↗</a></div>` : ''}
+  ${g.note ? `<div style="opacity:0.8;font-size:11.5px;margin-top:4px;">${esc(g.note)}</div>` : ''}
+</div>`);
+        }
+    }
+
+    box.innerHTML = blocks.join('');
+    box.style.display = 'block';
+    box.querySelectorAll('[data-ez-copy-cmd]').forEach(b => {
+        b.addEventListener('click', () => copyText(b.dataset.ezCopyCmd || '', 'command'));
+    });
+}
+
+function hideManualInstallGuide() {
+    const box = document.getElementById('ez-res-manual-guide');
+    if (box) box.style.display = 'none';
+}
+
 async function handleInstallAllResources() {
     const btn = document.getElementById('ez-install-all-btn');
     if (btn) {
         btn.disabled = true;
         btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Installing...';
     }
-    toast('info', 'Installing all missing resources (Patchright / Browser / cloudflared)...');
+    toast('info', 'Installing all missing resources (Apostate Browser / cloudflared)...');
     try {
         await apiPost('/resources/install-all');
+        hideManualInstallGuide();
         toast('success', 'All required resources are now installed!');
     } catch (err) {
         toast('error', `Resource setup failed: ${err.message}`);
+        showManualInstallGuide({
+            type: err.isPluginOffline404 ? 'plugin404' : 'all',
+            errorMessage: err.message,
+            guides: err.manualGuides || (err.manualGuide ? [err.manualGuide] : []),
+        });
     } finally {
-        if (btn) btn.innerHTML = '<i class="fa-solid fa-bolt"></i> 1-Click Install Missing';
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = '<i class="fa-solid fa-bolt"></i> 1-Click Install Missing';
+        }
         await refreshStatus();
     }
 }
@@ -744,13 +828,24 @@ async function handleSetupBrowser() {
         document.getElementById('ezimport_setup_browser'),
     ];
     btns.forEach(b => { if (b) { b.disabled = true; b.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Setting up...'; } });
-    toast('info', 'Setting up Apostate Chromium browser (downloading binary if needed)...');
+    toast('info', 'Setting up Apostate Chromium browser (with automatic Patchright fallback)...');
     try {
         const res = await apiPost('/browser/install');
-        toast('success', `Apostate v${res.apostate?.version || ''} (Chromium ${res.apostate?.chromiumVersion || ''}) setup complete!`);
+        hideManualInstallGuide();
+        const fbNote = res.apostate?.fallbackUsed ? ` (fallback: ${res.apostate.fallbackUsed})` : '';
+        toast('success', `Browser ready${fbNote}! ${res.apostate?.chromiumVersion || ''}`);
     } catch (err) {
         toast('error', `Browser setup failed: ${err.message}`);
+        showManualInstallGuide({
+            type: err.isPluginOffline404 ? 'plugin404' : 'browser',
+            errorMessage: err.message,
+            guides: err.manualGuide ? [err.manualGuide] : [],
+        });
     } finally {
+        const brResBtn = document.getElementById('ez-res-br-install');
+        if (brResBtn) { brResBtn.disabled = false; brResBtn.textContent = 'Setup Browser'; }
+        const hlBtn = document.getElementById('ez-hl-install-btn');
+        if (hlBtn) { hlBtn.disabled = false; hlBtn.innerHTML = '<i class="fa-solid fa-wrench"></i> Setup Browser'; }
         const settingsBtn = document.getElementById('ezimport_setup_browser');
         if (settingsBtn) {
             settingsBtn.disabled = false;
@@ -766,10 +861,20 @@ async function handleInstallCloudflared() {
     toast('info', 'Downloading official cloudflared binary from GitHub Releases...');
     try {
         const res = await apiPost('/cloudflared/install');
+        hideManualInstallGuide();
         toast('success', `cloudflared installed! (${res.version || res.path})`);
     } catch (err) {
         toast('error', `cloudflared install failed: ${err.message}`);
+        showManualInstallGuide({
+            type: err.isPluginOffline404 ? 'plugin404' : 'cloudflared',
+            errorMessage: err.message,
+            guides: err.manualGuide ? [err.manualGuide] : [],
+        });
     } finally {
+        const cfBtn = document.getElementById('ez-cf-install-btn');
+        if (cfBtn) { cfBtn.disabled = false; cfBtn.textContent = 'Install cloudflared'; }
+        const cfResBtn = document.getElementById('ez-res-cf-install');
+        if (cfResBtn) { cfResBtn.disabled = false; cfResBtn.textContent = 'Install cloudflared'; }
         await refreshStatus();
     }
 }
@@ -1859,10 +1964,17 @@ async function refreshStatus() {
         const pill = document.getElementById('ez-res-pill');
         if (pill) {
             pill.className = 'ez-res-pill warn';
-            pill.innerHTML = `<span class="ez-status-dot err"></span><span>Server Plugin ezimport offline</span>`;
+            pill.innerHTML = `<span class="ez-status-dot err"></span><span>Server Plugin ezimport offline (Setup needed)</span>`;
         }
         const cfText = document.getElementById('ez-cf-status-text');
         if (cfText) cfText.textContent = `Cannot reach Server Plugin (${err.message})`;
+        const brInfo = document.getElementById('ez-res-br-info');
+        if (brInfo) brInfo.textContent = 'Server Plugin offline (HTTP 404)';
+        const cfInfo = document.getElementById('ez-res-cf-info');
+        if (cfInfo) cfInfo.textContent = 'Server Plugin offline (HTTP 404)';
+        if (err.isPluginOffline404) {
+            showManualInstallGuide({ type: 'plugin404', errorMessage: err.message });
+        }
     }
 }
 

@@ -8,9 +8,13 @@ echo ==================================================
 set "SCRIPT_DIR=%~dp0"
 set "ST_ROOT="
 
-REM Try to auto-detect SillyTavern root relative to data/<user>/extensions/SillyTavern-ezimport
-if exist "%SCRIPT_DIR%..\..\..\..\config.yaml" (
+REM Auto-detect SillyTavern root across third-party (5 levels), extensions (4 levels), or repo root (1 level)
+if exist "%SCRIPT_DIR%..\..\..\..\..\config.yaml" (
+    for %%I in ("%SCRIPT_DIR%..\..\..\..\..") do set "ST_ROOT=%%~fI"
+) else if exist "%SCRIPT_DIR%..\..\..\..\config.yaml" (
     for %%I in ("%SCRIPT_DIR%..\..\..\..") do set "ST_ROOT=%%~fI"
+) else if exist "%SCRIPT_DIR%..\..\..\config.yaml" (
+    for %%I in ("%SCRIPT_DIR%..\..\..") do set "ST_ROOT=%%~fI"
 ) else if exist "%SCRIPT_DIR%..\config.yaml" (
     for %%I in ("%SCRIPT_DIR%..") do set "ST_ROOT=%%~fI"
 )
@@ -44,7 +48,7 @@ popd
 
 echo [3/3] Enabling server plugins in config.yaml...
 powershell -NoProfile -Command ^
-  "$p = '%ST_ROOT%\config.yaml'; $c = Get-Content -Raw $p; if ($c -match 'enableServerPlugins:\s*false') { $c = $c -replace 'enableServerPlugins:\s*false', 'enableServerPlugins: true'; Set-Content -NoNewline $p $c; Write-Output 'Enabled enableServerPlugins: true in config.yaml' } else { Write-Output 'enableServerPlugins already configured.' }"
+  "$p = '%ST_ROOT%\config.yaml'; $c = Get-Content -Raw $p; if ($c -match '(?m)^#?\s*enableServerPlugins:\s*false') { $c = $c -replace '(?m)^#?\s*enableServerPlugins:\s*false', 'enableServerPlugins: true'; Set-Content -NoNewline $p $c; Write-Output 'Enabled enableServerPlugins: true in config.yaml' } elseif ($c -notmatch '(?m)^enableServerPlugins:\s*true') { Add-Content $p \"`nenableServerPlugins: true\"; Write-Output 'Added enableServerPlugins: true to config.yaml' } else { Write-Output 'enableServerPlugins already enabled.' }"
 
 echo.
 echo ==================================================

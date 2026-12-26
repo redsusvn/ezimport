@@ -57,6 +57,53 @@ function getDefaultFingerprintPlatform() {
 
 /* ── Apostate Package & Binary Detection / 1-Click Installer ────────── */
 
+export function findSystemChromeFallback() {
+    const candidates = [];
+    if (process.platform === 'win32') {
+        const pf = process.env.PROGRAMFILES || 'C:\\Program Files';
+        const pf86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+        const la = process.env.LOCALAPPDATA || '';
+        candidates.push(
+            path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            ...(la ? [path.join(la, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
+            path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+            path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+            path.join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+        );
+    } else if (process.platform === 'darwin') {
+        candidates.push(
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Chromium.app/Contents/MacOS/Chromium',
+            '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        );
+    } else {
+        candidates.push(
+            '/usr/bin/google-chrome',
+            '/usr/bin/google-chrome-stable',
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/snap/bin/chromium',
+            '/usr/bin/brave-browser',
+        );
+    }
+    for (const c of candidates) {
+        if (c && fs.existsSync(c)) return c;
+    }
+    return null;
+}
+
+export function getBrowserManualGuide(pluginRoot = PLUGIN_ROOT) {
+    const dir = pluginRoot || 'plugins/ezimport';
+    return {
+        title: 'Manual Browser Setup (Apostate / Patchright Fallback)',
+        releaseUrl: 'https://github.com/heretic-tech/apostate/releases',
+        command: `cd "${dir}" && npm install --no-audit --no-fund && npx patchright install chromium`,
+        note: 'If Apostate binary download returns HTTP 404 or is unsupported on your OS/CPU (e.g., Intel macOS or Windows ARM64), ezimport automatically falls back to Patchright Chromium or your installed Google Chrome / Edge.',
+    };
+}
+
 export async function detectApostate(pluginRoot = PLUGIN_ROOT) {
     const pkgPath = path.join(pluginRoot, 'node_modules', '@heretic-tech', 'apostate', 'package.json');
     let pkgInstalled = fs.existsSync(pkgPath);
@@ -88,14 +135,32 @@ export async function detectApostate(pluginRoot = PLUGIN_ROOT) {
         // Package not installed yet
     }
 
+    // Fallback detection: Patchright bundled Chromium or system Chrome/Edge if Apostate binary is unavailable
+    let patchrightAvailable = false;
+    if (!binary?.found) {
+        try {
+            const pr = await import('patchright');
+            patchrightAvailable = Boolean(pr?.chromium);
+            const prExe = typeof pr?.chromium?.executablePath === 'function' ? pr.chromium.executablePath() : '';
+            if (prExe && fs.existsSync(prExe)) {
+                binary = { found: true, path: prExe, source: 'patchright-chromium', chromiumVersion: 'Patchright Chromium' };
+            } else {
+                const sysChrome = findSystemChromeFallback();
+                if (sysChrome && patchrightAvailable) {
+                    binary = { found: true, path: sysChrome, source: 'system-chrome-fallback', chromiumVersion: 'System Chrome/Edge' };
+                }
+            }
+        } catch { /* patchright not installed */ }
+    }
+
     return {
-        packageInstalled: pkgInstalled,
+        packageInstalled: pkgInstalled || patchrightAvailable,
         version: pkgVersion,
-        chromiumVersion,
+        chromiumVersion: binary?.chromiumVersion || chromiumVersion,
         binaryInstalled: Boolean(binary?.found),
         binaryPath: binary?.path || null,
         binarySource: binary?.source || null,
-        ready: Boolean(pkgInstalled && binary?.found),
+        ready: Boolean((pkgInstalled || patchrightAvailable) && binary?.found),
     };
 }
 
@@ -139,27 +204,69 @@ export function ensureApostateWindowsManifest(binaryPath, chromiumVersion) {
 
 export async function installApostateBrowser(pluginRoot = PLUGIN_ROOT) {
     const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
     const current = await detectApostate(pluginRoot);
 
     if (!current.packageInstalled) {
-        await runShellCommand(
-            npmCmd,
-            ['install', '@heretic-tech/apostate', '--no-audit', '--no-fund', '--loglevel=error'],
-            pluginRoot,
-            180_000
-        );
+        try {
+            await runShellCommand(
+                npmCmd,
+                ['install', '@heretic-tech/apostate', 'patchright', '--no-audit', '--no-fund', '--loglevel=error'],
+                pluginRoot,
+                180_000
+            );
+        } catch (npmErr) {
+            const err = new Error(`Failed to install browser packages via npm: ${npmErr.message}`);
+            err.manualGuide = getBrowserManualGuide(pluginRoot);
+            throw err;
+        }
     }
 
-    const mod = await import('@heretic-tech/apostate');
-    const binaryPath = await mod.ensureBinary({ downloadTimeoutMs: 600_000 });
-    ensureApostateWindowsManifest(binaryPath, mod.CHROMIUM_VERSION);
-    const after = await detectApostate(pluginRoot);
-    return {
-        ...after,
-        binaryPath: after.binaryPath || binaryPath,
-        binaryInstalled: true,
-        ready: true,
-    };
+    // 1) Primary: download Apostate's patched Chromium binary
+    let apostateErr = null;
+    try {
+        const mod = await import('@heretic-tech/apostate');
+        const binaryPath = await mod.ensureBinary({ downloadTimeoutMs: 600_000 });
+        ensureApostateWindowsManifest(binaryPath, mod.CHROMIUM_VERSION);
+        const after = await detectApostate(pluginRoot);
+        return {
+            ...after,
+            binaryPath: after.binaryPath || binaryPath,
+            binaryInstalled: true,
+            ready: true,
+        };
+    } catch (err) {
+        apostateErr = err;
+    }
+
+    // 2) Fallback #1: install Patchright's Chromium binary automatically if Apostate binary failed (404 / unsupported OS/arch / CDN block)
+    try {
+        await runShellCommand(npxCmd, ['patchright', 'install', 'chromium'], pluginRoot, 300_000);
+        const afterPr = await detectApostate(pluginRoot);
+        if (afterPr.ready) {
+            return {
+                ...afterPr,
+                fallbackUsed: 'patchright-chromium',
+                apostateWarning: apostateErr?.message || '',
+            };
+        }
+    } catch { /* try system chrome fallback next */ }
+
+    // 3) Fallback #2: use system Google Chrome / Edge / Brave via Patchright if already installed on host
+    const afterSys = await detectApostate(pluginRoot);
+    if (afterSys.ready) {
+        return {
+            ...afterSys,
+            fallbackUsed: afterSys.binarySource || 'system-chrome-fallback',
+            apostateWarning: apostateErr?.message || '',
+        };
+    }
+
+    const finalErr = new Error(
+        `Apostate browser download failed (${apostateErr?.message || 'HTTP 404 / download error'}) and Patchright fallback could not find a browser.`
+    );
+    finalErr.manualGuide = getBrowserManualGuide(pluginRoot);
+    throw finalErr;
 }
 
 export function buildApostateLaunchOptions({ headless = true, fingerprint = DEFAULT_FINGERPRINT_SEED, disableWebSecurity = true } = {}) {
@@ -365,7 +472,26 @@ function createApostateDriver({ profileDir }) {
             // Only disable web security / CSP when explicitly requested for legacy localhost proxy fallback.
             const needCspBypass = typeof disableWebSecurity === 'boolean' ? disableWebSecurity : (platform !== 'saucepan');
             const opts = buildApostateLaunchOptions({ headless, disableWebSecurity: needCspBypass });
-            const context = await apostate.launchPersistentContext(profileDir, opts);
+            let context;
+            try {
+                context = await apostate.launchPersistentContext(profileDir, opts);
+            } catch (apLaunchErr) {
+                // Automatic fallback to Patchright Chromium or system Chrome/Edge if Apostate binary is missing/unsupported
+                try {
+                    const pr = await import('patchright');
+                    const prExe = typeof pr?.chromium?.executablePath === 'function' ? pr.chromium.executablePath() : '';
+                    const exePath = (prExe && fs.existsSync(prExe)) ? prExe : findSystemChromeFallback();
+                    if (!exePath) throw apLaunchErr;
+                    context = await pr.chromium.launchPersistentContext(profileDir, {
+                        headless: Boolean(headless),
+                        executablePath: exePath,
+                        viewport: { width: 1366, height: 860 },
+                        args: opts.args,
+                    });
+                } catch {
+                    throw apLaunchErr;
+                }
+            }
             let closed = false;
             context.on('close', () => { closed = true; });
             let page = context.pages()[0] || await context.newPage();

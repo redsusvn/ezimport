@@ -69,7 +69,7 @@
 ### Step 2 — Install the Companion Server Plugin
 
 #### Option A: 1-Click Script (Recommended)
-Open the installed extension folder (usually `<SillyTavern>/data/default-user/extensions/SillyTavern-ezimport/`) and run:
+Open the installed extension folder (usually `<SillyTavern>/data/default-user/extensions/third-party/SillyTavern-ezimport/` or `<SillyTavern>/data/default-user/extensions/SillyTavern-ezimport/`) and run:
 - **Windows:** double-click `install-server-plugin.bat`
 - **Linux / macOS:**
   ```bash
@@ -129,6 +129,26 @@ If JanitorAI cannot reach the proxy or import fails:
    - https://chromewebstore.google.com/detail/disable-content-security/eckgajjlhojckchohogcblfjhpfdmoge
 4. **Enable the extension** by clicking its icon on your browser toolbar, then **reload the JanitorAI page** and click **Test Model** again.
 5. Once **Test Model succeeds**, it is ready to import — simply **send anything in the JanitorAI chat box**, and the character will automatically import into SillyTavern (and `cloudflared` will shut down automatically).
+
+### Fix: HTTP 404 When Installing Browser or `cloudflared`
+If clicking **Setup Browser**, **Install cloudflared**, or **1-Click Install Missing** shows **`HTTP 404`**:
+
+1. **Most common cause — Server Plugin not installed or not enabled yet:**
+   - Installing via SillyTavern's **Extensions → Install extension** UI only installs the frontend UI, not the companion `server-plugin/`.
+   - Run `install-server-plugin.bat` (Windows) or `./install-server-plugin.sh` (macOS/Linux) inside `<SillyTavern>/data/default-user/extensions/third-party/SillyTavern-ezimport/` (or copy `server-plugin/` to `<SillyTavern>/plugins/ezimport/`, run `npm install --omit=dev` inside it, and set `enableServerPlugins: true` in `config.yaml`).
+   - **Restart SillyTavern** and confirm `[ezimport] Server plugin initialized at /api/plugins/ezimport` appears in the console.
+2. **If the Server Plugin IS running, but the binary download still fails / returns 404 (e.g., blocked GitHub Releases or unsupported OS/CPU like Intel macOS / Windows ARM64):**
+   - **Browser fallback (automatic + manual):** `ezimport` automatically falls back to **Patchright Chromium** or your installed **Google Chrome / Microsoft Edge**. You can also install manually:
+     ```bash
+     cd <SillyTavern>/plugins/ezimport
+     npm install --no-audit --no-fund
+     npx patchright install chromium
+     ```
+   - **`cloudflared` fallback (automatic + manual):** `ezimport` tries GitHub Releases API + pinned release fallback automatically (and auto-extracts `.tgz` on macOS). To install manually:
+     - **Windows:** `winget install --id Cloudflare.cloudflared` (or download `cloudflared-windows-amd64.exe` from [GitHub Releases](https://github.com/cloudflare/cloudflared/releases/latest) and save it as `<SillyTavern>/plugins/ezimport/bin/cloudflared.exe`)
+     - **macOS:** `brew install cloudflared`
+     - **Linux:** Download `cloudflared-linux-amd64` (or `arm64`) to `<SillyTavern>/plugins/ezimport/bin/cloudflared` and `chmod +x` it
+     - *Note:* **JanitorAI Auto Import** does not need `cloudflared` at all, and **Saucepan.ai Auto Import** automatically falls back to built-in SSH (`localhost.run`) when `cloudflared` is unavailable.
 
 ### Common SillyTavern Notices After Import
 - **`Mandatory prompts exceed the context size.`** — Some RPG characters have very long definitions (20k–35k+ characters). Open **AI Response Configuration** in SillyTavern and increase **Context (tokens)** (e.g., `32768`, `65536`, or `128000` depending on your LLM API).

@@ -16,18 +16,38 @@ export function getCloudflaredDownloadInfo(platform = process.platform, arch = p
     const base = 'https://github.com/cloudflare/cloudflared/releases/latest/download';
     if (platform === 'win32') {
         const asset = arch === 'ia32' ? 'cloudflared-windows-386.exe' : 'cloudflared-windows-amd64.exe';
-        return { url: `${base}/${asset}`, filename: 'cloudflared.exe', archive: false };
+        return { url: `${base}/${asset}`, asset, filename: 'cloudflared.exe', archive: false };
     }
     if (platform === 'linux') {
         const map = { x64: 'amd64', arm64: 'arm64', arm: 'arm', ia32: '386' };
         const a = map[arch] || 'amd64';
-        return { url: `${base}/cloudflared-linux-${a}`, filename: 'cloudflared', archive: false };
+        const asset = `cloudflared-linux-${a}`;
+        return { url: `${base}/${asset}`, asset, filename: 'cloudflared', archive: false };
     }
     if (platform === 'darwin') {
         const a = arch === 'arm64' ? 'arm64' : 'amd64';
-        return { url: `${base}/cloudflared-darwin-${a}.tgz`, filename: 'cloudflared', archive: true };
+        const asset = `cloudflared-darwin-${a}.tgz`;
+        return { url: `${base}/${asset}`, asset, filename: 'cloudflared', archive: true };
     }
     throw new Error(`Unsupported platform: ${platform}/${arch}`);
+}
+
+export function getCloudflaredManualGuide(binDir = '', platform = process.platform, arch = process.arch) {
+    let info = { url: 'https://github.com/cloudflare/cloudflared/releases/latest', asset: 'cloudflared', filename: platform === 'win32' ? 'cloudflared.exe' : 'cloudflared' };
+    try { info = getCloudflaredDownloadInfo(platform, arch); } catch { /* ignore */ }
+    const cmd = platform === 'win32'
+        ? 'winget install --id Cloudflare.cloudflared'
+        : (platform === 'darwin'
+            ? 'brew install cloudflared'
+            : `curl -L "${info.url}" -o "${path.join(binDir || 'plugins/ezimport/bin', info.filename)}" && chmod +x "${path.join(binDir || 'plugins/ezimport/bin', info.filename)}"`);
+    return {
+        title: 'Manual cloudflared Installation',
+        releaseUrl: 'https://github.com/cloudflare/cloudflared/releases/latest',
+        directUrl: info.url,
+        targetPath: binDir ? path.join(binDir, info.filename) : `plugins/ezimport/bin/${info.filename}`,
+        command: cmd,
+        note: 'Note: JanitorAI Auto Import does NOT need cloudflared at all, and Saucepan.ai Auto Import automatically falls back to built-in SSH (localhost.run) if cloudflared is not installed.',
+    };
 }
 
 export function findCloudflared(binDir) {
@@ -39,7 +59,13 @@ export function findCloudflared(binDir) {
         candidates.push(
             'C:\\Program Files (x86)\\cloudflared\\cloudflared.exe',
             'C:\\Program Files\\cloudflared\\cloudflared.exe',
+            ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, 'cloudflared', 'cloudflared.exe')] : []),
+            ...(process.env.USERPROFILE ? [path.join(process.env.USERPROFILE, 'scoop', 'shims', 'cloudflared.exe')] : []),
         );
+    } else if (process.platform === 'darwin') {
+        candidates.push('/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared');
+    } else {
+        candidates.push('/usr/local/bin/cloudflared', '/usr/bin/cloudflared');
     }
 
     for (const c of candidates) {
@@ -70,31 +96,104 @@ export function getCloudflaredVersion(binaryPath) {
     }
 }
 
-export async function installCloudflared(binDir) {
-    const info = getCloudflaredDownloadInfo();
-    if (info.archive) {
-        throw new Error('macOS requires `brew install cloudflared` (archive download not auto-extracted).');
+async function resolveCloudflaredApiFallbackUrl(assetName, fetchFn = fetch) {
+    try {
+        const r = await fetchFn('https://api.github.com/repos/cloudflare/cloudflared/releases/latest', {
+            headers: {
+                'Accept': 'application/vnd.github+json',
+                'User-Agent': 'SillyTavern-ezimport',
+            },
+            signal: AbortSignal.timeout(12_000),
+        });
+        if (!r.ok) return '';
+        const data = await r.json().catch(() => null);
+        const assets = Array.isArray(data?.assets) ? data.assets : [];
+        const exact = assets.find(a => a && a.name === assetName && a.browser_download_url);
+        if (exact) return exact.browser_download_url;
+        const loose = assets.find(a => a && typeof a.name === 'string' && a.name.toLowerCase().includes(assetName.replace(/\.exe$|\.tgz$/, '').toLowerCase()) && a.browser_download_url);
+        return loose?.browser_download_url || '';
+    } catch {
+        return '';
     }
+}
+
+export async function installCloudflared(binDir, { fetchFn = fetch, platform = process.platform, arch = process.arch } = {}) {
+    const info = getCloudflaredDownloadInfo(platform, arch);
     fs.mkdirSync(binDir, { recursive: true });
     const targetPath = path.join(binDir, info.filename);
-    const tmpPath = targetPath + '.download';
+    const tmpPath = targetPath + (info.archive ? '.tgz.download' : '.download');
 
-    const res = await fetch(info.url, {
-        redirect: 'follow',
-        headers: { 'User-Agent': 'SillyTavern-ezimport' },
-    });
-    if (!res.ok) {
-        throw new Error(`Tải cloudflared thất bại (HTTP ${res.status})`);
+    const pinnedFallback = `https://github.com/cloudflare/cloudflared/releases/download/2025.2.1/${info.asset}`;
+    const candidateUrls = [info.url];
+    const errors = [];
+
+    let buf = null;
+    for (let i = 0; i < 3; i++) {
+        let url = candidateUrls[i];
+        if (!url && i === 1) {
+            // Fallback #1: dynamically resolve latest asset from GitHub Releases API (handles /latest/download/ 404 or renamed assets)
+            const apiUrl = await resolveCloudflaredApiFallbackUrl(info.asset, fetchFn);
+            if (apiUrl && !candidateUrls.includes(apiUrl)) {
+                candidateUrls.push(apiUrl);
+                url = apiUrl;
+            }
+        }
+        if (!url && i >= 1 && !candidateUrls.includes(pinnedFallback)) {
+            // Fallback #2: known pinned release tag
+            candidateUrls.push(pinnedFallback);
+            url = pinnedFallback;
+        }
+        if (!url) continue;
+
+        try {
+            const res = await fetchFn(url, {
+                redirect: 'follow',
+                headers: { 'User-Agent': 'SillyTavern-ezimport' },
+                signal: AbortSignal.timeout(60_000),
+            });
+            if (!res.ok) {
+                errors.push(`HTTP ${res.status} (${url})`);
+                continue;
+            }
+            const data = Buffer.from(await res.arrayBuffer());
+            if (data.length < 1_000_000) {
+                errors.push(`Downloaded file too small (${data.length} bytes) from ${url}`);
+                continue;
+            }
+            buf = data;
+            break;
+        } catch (err) {
+            errors.push(`${err.message || String(err)} (${url})`);
+        }
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 1_000_000) {
-        throw new Error('File cloudflared tải về không hợp lệ (kích thước quá nhỏ).');
+
+    if (!buf) {
+        const err = new Error(`Failed to download cloudflared (${errors[0] || 'network error'}). Use the manual install guide below or rely on built-in SSH fallback.`);
+        err.manualGuide = getCloudflaredManualGuide(binDir, platform, arch);
+        throw err;
     }
+
     fs.writeFileSync(tmpPath, buf);
-    if (process.platform !== 'win32') {
-        fs.chmodSync(tmpPath, 0o755);
+    if (info.archive) {
+        try {
+            execFileSync('tar', ['-xzf', tmpPath, '-C', binDir], { stdio: 'ignore', timeout: 30_000 });
+            fs.unlinkSync(tmpPath);
+        } catch (tarErr) {
+            try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+            const err = new Error(`Downloaded cloudflared archive, but failed to extract on ${platform}: ${tarErr.message}. Install via \`brew install cloudflared\`.`);
+            err.manualGuide = getCloudflaredManualGuide(binDir, platform, arch);
+            throw err;
+        }
+    } else {
+        if (platform !== 'win32') {
+            fs.chmodSync(tmpPath, 0o755);
+        }
+        fs.renameSync(tmpPath, targetPath);
     }
-    fs.renameSync(tmpPath, targetPath);
+
+    if (platform !== 'win32' && fs.existsSync(targetPath)) {
+        try { fs.chmodSync(targetPath, 0o755); } catch { /* ignore */ }
+    }
     const version = getCloudflaredVersion(targetPath);
     return { path: targetPath, version };
 }

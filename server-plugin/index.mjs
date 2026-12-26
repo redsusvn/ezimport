@@ -107,7 +107,7 @@ export async function init(router) {
             const result = await installCloudflared(BIN_DIR);
             res.json({ ok: true, installed: true, path: result.path, version: result.version });
         } catch (err) {
-            res.status(500).json({ ok: false, error: err.message || 'Failed to install cloudflared' });
+            res.status(500).json({ ok: false, error: err.message || 'Failed to install cloudflared', manualGuide: err.manualGuide || null });
         } finally {
             installingCloudflared = false;
         }
@@ -122,7 +122,7 @@ export async function init(router) {
             const result = await installApostateBrowser(__dirname);
             res.json({ ok: true, installed: true, apostate: result });
         } catch (err) {
-            res.status(500).json({ ok: false, error: err.message || 'Apostate browser setup failed' });
+            res.status(500).json({ ok: false, error: err.message || 'Apostate browser setup failed', manualGuide: err.manualGuide || null });
         } finally {
             installingBrowser = false;
         }
@@ -134,6 +134,7 @@ export async function init(router) {
         }
         const results = {};
         const errors = [];
+        const manualGuides = [];
         const before = await buildResourcesStatus();
 
         if (!before.cloudflared.installed) {
@@ -142,6 +143,7 @@ export async function init(router) {
                 results.cloudflared = await installCloudflared(BIN_DIR);
             } catch (err) {
                 errors.push(`cloudflared: ${err.message}`);
+                if (err.manualGuide) manualGuides.push(err.manualGuide);
             } finally {
                 installingCloudflared = false;
             }
@@ -152,6 +154,7 @@ export async function init(router) {
                 results.apostate = await installApostateBrowser(__dirname);
             } catch (err) {
                 errors.push(`apostate: ${err.message}`);
+                if (err.manualGuide) manualGuides.push(err.manualGuide);
             } finally {
                 installingBrowser = false;
             }
@@ -162,6 +165,7 @@ export async function init(router) {
             ok: errors.length === 0,
             results,
             error: errors.join('; '),
+            manualGuides,
             ...after,
         });
     });

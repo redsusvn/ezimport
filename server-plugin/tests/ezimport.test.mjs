@@ -14,7 +14,7 @@ import {
     embedCharaIntoPng,
     createMinimalPng,
 } from '../lib/parser.mjs';
-import { getCloudflaredDownloadInfo, createCaptureManager } from '../lib/cloudflared.mjs';
+import { getCloudflaredDownloadInfo, installCloudflared, createCaptureManager } from '../lib/cloudflared.mjs';
 
 test('parseJanitorUrl parses full URLs and bare UUIDs', () => {
     const u1 = parseJanitorUrl('https://janitorai.com/characters/12345678-1234-1234-1234-123456789abc_character-alice-wonderland');
@@ -269,4 +269,53 @@ test('captureManager handles Test Model ping without closing, then captures & au
     assert.equal(st.status, 'captured');
     assert.equal(st.tunnelRunning, false);
     assert.equal(st.capturedCard.data.name, 'Luna');
+});
+
+test('installCloudflared falls back to GitHub Releases API on HTTP 404 and attaches manualGuide if all fail', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ezimport-cf-'));
+    try {
+        const calls = [];
+        const fakeBinary = Buffer.alloc(1_200_000, 0x41);
+        const mockFetch = async (url) => {
+            calls.push(url);
+            if (url.includes('/releases/latest/download/')) {
+                return { ok: false, status: 404 };
+            }
+            if (url.includes('api.github.com/repos/cloudflare/cloudflared/releases/latest')) {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        assets: [{ name: 'cloudflared-windows-amd64.exe', browser_download_url: 'https://mirror.example/cloudflared-windows-amd64.exe' }],
+                    }),
+                };
+            }
+            if (url === 'https://mirror.example/cloudflared-windows-amd64.exe') {
+                return { ok: true, status: 200, arrayBuffer: async () => fakeBinary };
+            }
+            return { ok: false, status: 404 };
+        };
+
+        const installed = await installCloudflared(tmpDir, { fetchFn: mockFetch, platform: 'win32', arch: 'x64' });
+        assert.ok(fs.existsSync(installed.path));
+        assert.ok(calls.some(u => u.includes('api.github.com')), 'Must fall back to GitHub Releases API on 404');
+
+        // When every URL returns 404, must attach manualGuide
+        const always404 = async () => ({ ok: false, status: 404 });
+        let caught = null;
+        try {
+            await installCloudflared(tmpDir, { fetchFn: always404, platform: 'win32', arch: 'x64' });
+        } catch (err) {
+            caught = err;
+        }
+        assert.ok(caught, 'Must throw when all fallbacks fail');
+        assert.match(caught.message, /404/);
+        assert.ok(caught.manualGuide?.command, 'Must attach manualGuide with command');
+        assert.match(caught.manualGuide.releaseUrl, /cloudflare\/cloudflared/);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
 });
