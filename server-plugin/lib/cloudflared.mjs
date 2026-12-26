@@ -8,7 +8,7 @@ import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
-import { parseJanitorCapturePayload } from './parser.mjs';
+import { parseJanitorCapturePayload, parseSaucepanCapturePayload } from './parser.mjs';
 
 const MODEL_ID = 'ezimport-capture';
 
@@ -99,6 +99,202 @@ export async function installCloudflared(binDir) {
     return { path: targetPath, version };
 }
 
+export async function startSshFallbackTunnel(localPort, { spawnFn = spawn, timeoutMs = 15_000 } = {}) {
+    let proc = null;
+    let stopped = false;
+
+    const stop = async () => {
+        if (stopped) return;
+        stopped = true;
+        if (proc) {
+            const p = proc;
+            proc = null;
+            try { p.kill('SIGTERM'); } catch { /* ignore */ }
+            setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, 1200).unref?.();
+        }
+    };
+
+    const tunnelUrl = await new Promise((resolve, reject) => {
+        proc = spawnFn('ssh', [
+            '-o', 'StrictHostKeyChecking=no',
+            '-o', 'UserKnownHostsFile=/dev/null',
+            '-o', 'ConnectTimeout=8',
+            '-o', 'ServerAliveInterval=15',
+            '-R', `80:127.0.0.1:${localPort}`,
+            'nokey@localhost.run',
+            '--', '--output', 'json',
+        ], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+        });
+        let settled = false;
+        let logs = '';
+
+        const timer = setTimeout(() => {
+            if (!settled) {
+                settled = true;
+                reject(new Error(`Timed out waiting for SSH fallback tunnel (${Math.round(timeoutMs / 1000)}s).`));
+            }
+        }, timeoutMs);
+
+        const onChunk = (buf) => {
+            const s = buf.toString('utf8');
+            logs += s;
+            const jsonMatch = s.match(/"address"\s*:\s*"([a-z0-9.-]+\.[a-z]{2,})"/i);
+            const urlMatch = jsonMatch ? `https://${jsonMatch[1]}` : (s.match(/https:\/\/[a-z0-9-]+\.(?:app\.)?lhr\.life/i)?.[0] || '');
+            if (urlMatch && !settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(urlMatch);
+            }
+        };
+
+        proc.stdout?.on('data', onChunk);
+        proc.stderr?.on('data', onChunk);
+        proc.on('error', (err) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                reject(err);
+            }
+        });
+        proc.on('exit', (code) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error(`SSH fallback tunnel exited early (code ${code}). ${logs.slice(-200)}`));
+            }
+        });
+    }).catch(async (err) => {
+        await stop();
+        throw err;
+    });
+
+    if (spawnFn === spawn) {
+        const probeDeadline = Date.now() + 5_000;
+        while (Date.now() < probeDeadline) {
+            try {
+                const r = await fetch(`${tunnelUrl}/v1/models`, { signal: AbortSignal.timeout(2000) });
+                if (r.ok) break;
+            } catch { /* wait */ }
+            await new Promise(r => setTimeout(r, 400));
+        }
+    }
+
+    return {
+        provider: 'localhost.run',
+        tunnelUrl,
+        proxyUrl: `${tunnelUrl}/v1/chat/completions`,
+        publicProxyUrl: `${tunnelUrl}/v1/chat/completions`,
+        stop,
+    };
+}
+
+export async function startQuickTunnel(localPort, { binDir = '', cloudflaredPath = null, spawnFn = spawn, timeoutMs = 25_000, allowSshFallback = true } = {}) {
+    const cfBin = cloudflaredPath || findCloudflared(binDir).path;
+    if (!cfBin) {
+        if (allowSshFallback && spawnFn === spawn) {
+            return await startSshFallbackTunnel(localPort, { spawnFn });
+        }
+        throw new Error('cloudflared is not installed yet. Click "Install cloudflared" or "1-Click Install Missing" first.');
+    }
+
+    let proc = null;
+    let stopped = false;
+
+    const stop = async () => {
+        if (stopped) return;
+        stopped = true;
+        if (proc) {
+            const p = proc;
+            proc = null;
+            try { p.kill('SIGTERM'); } catch { /* ignore */ }
+            setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, 1500).unref?.();
+        }
+    };
+
+    try {
+        const tunnelUrl = await new Promise((resolve, reject) => {
+            proc = spawnFn(cfBin, ['tunnel', '--url', `http://127.0.0.1:${localPort}`, '--no-autoupdate'], {
+                stdio: ['ignore', 'pipe', 'pipe'],
+                windowsHide: true,
+            });
+            let settled = false;
+            let logs = '';
+
+            const timer = setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    reject(new Error(`Timed out waiting for cloudflared tunnel URL (${Math.round(timeoutMs / 1000)}s).`));
+                }
+            }, timeoutMs);
+
+            const onChunk = (buf) => {
+                const s = buf.toString('utf8');
+                logs += s;
+                const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+                if (m && !settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(m[0]);
+                }
+            };
+
+            proc.stdout?.on('data', onChunk);
+            proc.stderr?.on('data', onChunk);
+            proc.on('error', (err) => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    reject(err);
+                }
+            });
+            proc.on('exit', (code) => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    if (/429 Too Many Requests|error code:\s*1015/i.test(logs)) {
+                        reject(new Error('Cloudflare Quick Tunnel rate-limited (429 Too Many Requests). Please wait ~60 seconds and try again.'));
+                    } else {
+                        reject(new Error(`cloudflared exited early (code ${code}). ${logs.slice(-240)}`));
+                    }
+                }
+            });
+        });
+
+        // Wait briefly for Cloudflare quick-tunnel DNS & routing to become reachable (real tunnels only)
+        if (spawnFn === spawn) {
+            const probeDeadline = Date.now() + 6_000;
+            while (Date.now() < probeDeadline) {
+                try {
+                    const r = await fetch(`${tunnelUrl}/v1/models`, { signal: AbortSignal.timeout(2000) });
+                    if (r.ok) break;
+                } catch { /* DNS propagating */ }
+                await new Promise(r => setTimeout(r, 450));
+            }
+        }
+
+        return {
+            provider: 'cloudflared',
+            tunnelUrl,
+            proxyUrl: `${tunnelUrl}/v1/chat/completions`,
+            publicProxyUrl: `${tunnelUrl}/v1/chat/completions`,
+            stop,
+        };
+    } catch (cfErr) {
+        await stop();
+        // Automatically fall back to built-in SSH tunnel (localhost.run) if cloudflared is rate-limited (429) or fails!
+        if (allowSshFallback && spawnFn === spawn) {
+            try {
+                return await startSshFallbackTunnel(localPort, { spawnFn });
+            } catch {
+                // Throw original cloudflared error if SSH fallback also unavailable
+            }
+        }
+        throw cfErr;
+    }
+}
+
 function generateCaptureApiKey() {
     return 'jcap_' + crypto.randomBytes(18).toString('base64url');
 }
@@ -160,6 +356,8 @@ export function createCaptureManager({ binDir = '', cloudflaredPath = null, spaw
     let activeTimer = null;
     let state = {
         status: 'idle', // idle | starting | waiting | captured | stopped | expired | error
+        platform: 'janitor', // janitor | saucepan
+        providerName: 'ezimport-temp',
         tunnelRunning: false,
         tunnelUrl: '',
         proxyUrl: '',
@@ -213,6 +411,8 @@ export function createCaptureManager({ binDir = '', cloudflaredPath = null, spaw
         }
         return {
             status: state.status,
+            platform: state.platform || 'janitor',
+            providerName: state.providerName || 'ezimport-temp',
             tunnelRunning: state.tunnelRunning,
             tunnelUrl: state.tunnelUrl,
             proxyUrl: state.proxyUrl,
@@ -222,6 +422,7 @@ export function createCaptureManager({ binDir = '', cloudflaredPath = null, spaw
             charName: state.charName,
             avatarUrl: state.meta?.avatar_url || '',
             janitorUrl: state.meta?.janitor_url || '',
+            saucepanUrl: state.meta?.saucepan_url || '',
             expiresAt: state.expiresAt,
             capturedCard: state.capturedCard,
             capturedStats: state.capturedStats,
@@ -230,19 +431,22 @@ export function createCaptureManager({ binDir = '', cloudflaredPath = null, spaw
         };
     }
 
-    async function start({ charName = '', meta = null } = {}) {
+    async function start({ charName = '', meta = null, platform = 'janitor' } = {}) {
         await stopInfrastructure();
 
         const cfBin = cloudflaredPath || findCloudflared(binDir).path;
         if (!cfBin) {
-            throw new Error('Chưa cài đặt cloudflared. Vui lòng nhấn nút "Cài đặt cloudflared" trước.');
+            throw new Error('cloudflared is not installed yet. Click "Install cloudflared" first.');
         }
 
+        const plat = platform === 'saucepan' ? 'saucepan' : 'janitor';
         const apiKey = generateCaptureApiKey();
         const expiresAt = Date.now() + ttlMs;
 
         state = {
             status: 'starting',
+            platform: plat,
+            providerName: 'ezimport-temp',
             tunnelRunning: false,
             tunnelUrl: '',
             proxyUrl: '',
@@ -322,30 +526,36 @@ export function createCaptureManager({ binDir = '', cloudflaredPath = null, spaw
                     return;
                 }
 
-                const parsed = parseJanitorCapturePayload(payload, state.charName, state.meta);
+                const parsed = state.platform === 'saucepan'
+                    ? parseSaucepanCapturePayload(payload, state.charName, state.meta)
+                    : parseJanitorCapturePayload(payload, state.charName, state.meta);
                 if (parsed.isPing) {
                     sendOpenAiReply(
                         req,
                         res,
                         Boolean(payload?.stream),
                         payload?.model,
-                        'Proxy connection OK! Bây giờ hãy bấm Save, tải lại trang JanitorAI nếu cần, rồi gửi bất kỳ tin nhắn nào trong khung chat để tự động import vào SillyTavern.'
+                        'Proxy connection OK! Now save the provider, open a new chat, select this provider, and send any message to import into SillyTavern.'
                     );
                     return;
                 }
 
-                // Captured! Mark done, burn key, reply to JanitorAI, then immediately shut down cloudflared + local server.
+                // Captured! Mark done, burn key, reply, then immediately shut down cloudflared + local server.
                 state.status = 'captured';
                 state.apiKey = '';
                 state.charName = parsed.charName;
                 state.capturedCard = parsed.card;
                 state.capturedStats = {
                     charName: parsed.charName,
-                    personaChars: parsed.persona.length,
-                    scenarioChars: parsed.scenario.length,
-                    examplesChars: parsed.examples.length,
-                    greetingChars: parsed.greeting.length,
-                    detectedUserName: parsed.detectedUserName,
+                    personaChars: (parsed.persona || '').length,
+                    personalityChars: (parsed.personality || '').length,
+                    scenarioChars: (parsed.scenario || '').length,
+                    examplesChars: (parsed.examples || '').length,
+                    greetingChars: (parsed.greeting || '').length,
+                    systemPromptChars: (parsed.extraSys || '').length,
+                    postHistoryChars: (parsed.postHistory || '').length,
+                    creatorNotesChars: (parsed.card?.data?.creator_notes || '').length,
+                    detectedUserName: parsed.detectedUserName || '',
                 };
 
                 sendOpenAiReply(
@@ -353,7 +563,7 @@ export function createCaptureManager({ binDir = '', cloudflaredPath = null, spaw
                     res,
                     Boolean(payload?.stream),
                     payload?.model,
-                    `✅ Đã import nhân vật "${parsed.charName}" vào SillyTavern (ezimport)! Server cloudflared và one-time API key đã tự động tắt.`,
+                    `✅ Imported "${parsed.charName}" into SillyTavern (ezimport)! Cloudflared tunnel and one-time API key have automatically stopped.`,
                     () => {
                         setTimeout(() => { void stopInfrastructure(); }, 30);
                     }

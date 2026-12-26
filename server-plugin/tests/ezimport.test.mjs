@@ -5,8 +5,10 @@ import { EventEmitter } from 'node:events';
 
 import {
     parseJanitorUrl,
+    parseSaucepanUrl,
     parseChubUrl,
     parseJanitorCapturePayload,
+    parseSaucepanCapturePayload,
     buildV2Card,
     extractCharaFromPng,
     embedCharaIntoPng,
@@ -31,6 +33,94 @@ test('parseChubUrl parses chub.ai and venus.chub.ai URLs', () => {
     assert.equal(parseChubUrl('https://chub.ai/characters/creator/my-char-123'), 'creator/my-char-123');
     assert.equal(parseChubUrl('https://venus.chub.ai/characters/creator/my-char-123?tab=chat'), 'creator/my-char-123');
     assert.equal(parseChubUrl('https://janitorai.com/characters/abc'), null);
+});
+
+test('parseSaucepanUrl parses companion and chat URLs', () => {
+    const c1 = parseSaucepanUrl('https://saucepan.ai/companion/60bc2b51-6fa1-46c3-b584-02146055f544');
+    assert.deepEqual(c1, { type: 'companion', id: '60bc2b51-6fa1-46c3-b584-02146055f544' });
+
+    const c2 = parseSaucepanUrl('https://saucepan.ai/chat/a88a6690-9398-4538-a799-9de44ad99e7c/chat');
+    assert.deepEqual(c2, { type: 'chat', id: 'a88a6690-9398-4538-a799-9de44ad99e7c' });
+
+    assert.equal(parseSaucepanUrl('https://janitorai.com/characters/123'), null);
+});
+
+test('parseSaucepanCapturePayload extracts V2 card fields and ignores short Test Connection pings', () => {
+    const ping = parseSaucepanCapturePayload({
+        messages: [{ role: 'user', content: 'Say hello' }],
+    });
+    assert.equal(ping.isPing, true);
+
+    const full = parseSaucepanCapturePayload({
+        messages: [
+            {
+                role: 'system',
+                content: 'You are Aria, a playful café barista who secretly practices alchemy.\n\n<scenario>Rainy evening at the corner café.</scenario>',
+            },
+            { role: 'assistant', content: '*Aria slides a steaming mug across the counter.* "Late night again?"' },
+            { role: 'user', content: 'hi' },
+        ],
+    }, 'Aria', {
+        creator: '@Barrett_',
+        topics: ['Slice of Life', 'Fantasy'],
+        description_plain: 'A cozy fantasy slice-of-life companion set in an alchemist café.',
+        saucepan_url: 'https://saucepan.ai/companion/60bc2b51-6fa1-46c3-b584-02146055f544',
+    });
+
+    assert.equal(full.isPing, false);
+    assert.equal(full.charName, 'Aria');
+    assert.equal(full.card.spec, 'chara_card_v2');
+    assert.equal(full.card.data.name, 'Aria');
+    assert.match(full.card.data.description, /playful café barista/);
+    assert.match(full.card.data.scenario, /Rainy evening/);
+    assert.match(full.card.data.first_mes, /Aria slides a steaming mug/);
+    assert.match(full.card.data.creator_notes, /alchemist café/);
+    assert.equal(full.card.data.extensions.ezimport.source, 'saucepan-capture');
+
+    // Multi-system prompt + trailing post-history instructions + user persona normalization
+    const multiSys = parseSaucepanCapturePayload({
+        messages: [
+            { role: 'system', content: 'Follow immersive roleplay rules. Never speak for Alex.' },
+            {
+                role: 'system',
+                content: '<character_description>Kael is a rogue clockmaker watching over Alex.</character_description><personality>Sarcastic, loyal</personality><example_dialogs>{{char}}: "Watch the gears, Alex."</example_dialogs><user_persona>Name: Alex\nTime traveler.</user_persona>',
+            },
+            { role: 'assistant', content: '*Kael adjusts his goggles.* "You are late, Alex."' },
+            { role: 'user', content: 'Alex: hi' },
+            { role: 'system', content: 'Write at least two descriptive paragraphs in third-person perspective.' },
+        ],
+    }, 'Kael', { creator: '@Clockwork', description_plain: 'Public companion overview for Kael.' });
+
+    assert.equal(multiSys.isPing, false);
+    assert.equal(multiSys.detectedUserName, 'Alex');
+    assert.match(multiSys.card.data.description, /rogue clockmaker watching over \{\{user\}\}/);
+    assert.match(multiSys.card.data.personality, /Sarcastic, loyal/);
+    assert.match(multiSys.card.data.mes_example, /Watch the gears, \{\{user\}\}/);
+    assert.match(multiSys.card.data.system_prompt, /immersive roleplay rules\. Never speak for \{\{user\}\}/);
+    assert.match(multiSys.card.data.post_history_instructions, /two descriptive paragraphs/);
+    assert.match(multiSys.card.data.first_mes, /You are late, \{\{user\}\}/);
+    assert.equal(multiSys.card.data.creator_notes, 'Public companion overview for Kael.');
+
+    // Saucepan default "[ User Description ]" section MUST be stripped and user name restored to {{user}}
+    const withUserDesc = parseSaucepanCapturePayload({
+        messages: [
+            {
+                role: 'system',
+                content: `Enro approaches james with his characteristic smug grin.\nThe roleplay revolves around Enro's relationship with James.\n\n[ User Description ]\nName: james\nYour best friend`,
+            },
+            { role: 'assistant', content: '*Enro smirks at james.* "Hey James, over here."' },
+            { role: 'user', content: 'hi' },
+        ],
+    }, 'Enro');
+
+    assert.equal(withUserDesc.isPing, false);
+    assert.equal(withUserDesc.detectedUserName, 'james');
+    assert.doesNotMatch(withUserDesc.card.data.description, /User Description/i);
+    assert.doesNotMatch(withUserDesc.card.data.description, /Your best friend/i);
+    assert.doesNotMatch(withUserDesc.card.data.description, /\bjames\b/i);
+    assert.match(withUserDesc.card.data.description, /approaches \{\{user\}\} with his characteristic smug grin/);
+    assert.match(withUserDesc.card.data.description, /relationship with \{\{user\}\}/);
+    assert.match(withUserDesc.card.data.first_mes, /smirks at \{\{user\}\}.*"Hey \{\{user\}\}, over here\."/);
 });
 
 test('parseJanitorCapturePayload detects Test Model ping vs full chat payload', () => {

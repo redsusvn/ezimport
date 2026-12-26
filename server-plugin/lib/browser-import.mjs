@@ -15,7 +15,13 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
-import { parseJanitorCapturePayload, parseJanitorUrl } from './parser.mjs';
+import {
+    parseJanitorCapturePayload,
+    parseJanitorUrl,
+    parseSaucepanCapturePayload,
+    parseSaucepanUrl,
+} from './parser.mjs';
+import { startQuickTunnel } from './cloudflared.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
@@ -30,6 +36,15 @@ function sleep(ms) {
 
 function stripAnsi(str) {
     return String(str || '').replace(/\x1B\[[0-9;]*[a-zA-Z]/g, '').trim();
+}
+
+function summarizePlaywrightError(raw) {
+    let clean = stripAnsi(raw);
+    for (const marker of ['Browser logs:', 'Call log:']) {
+        const idx = clean.indexOf(marker);
+        if (idx > 0) clean = clean.slice(0, idx).trim();
+    }
+    return clean.replace(/\s+/g, ' ').trim().slice(0, 220);
 }
 
 function getDefaultFingerprintPlatform() {
@@ -145,19 +160,24 @@ export async function installApostateBrowser(pluginRoot = PLUGIN_ROOT) {
     };
 }
 
-export function buildApostateLaunchOptions({ headless = true, fingerprint = DEFAULT_FINGERPRINT_SEED } = {}) {
+export function buildApostateLaunchOptions({ headless = true, fingerprint = DEFAULT_FINGERPRINT_SEED, disableWebSecurity = true } = {}) {
+    const args = [
+        '--no-first-run',
+        '--no-default-browser-check',
+    ];
+    if (disableWebSecurity) {
+        args.unshift(
+            '--disable-web-security',
+            '--allow-running-insecure-content',
+            '--disable-features=BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults'
+        );
+    }
     return {
         headless: Boolean(headless),
         fingerprint,
         fingerprintPlatform: getDefaultFingerprintPlatform(),
         geoip: false,
-        args: [
-            '--disable-web-security',
-            '--allow-running-insecure-content',
-            '--disable-features=BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults',
-            '--no-first-run',
-            '--no-default-browser-check',
-        ],
+        args,
     };
 }
 
@@ -212,8 +232,9 @@ function sendOpenAiReply(req, res, stream, model, text) {
     }));
 }
 
-export async function startLocalCaptureServer({ charName = '', meta = null } = {}) {
+export async function startLocalCaptureServer({ charName = '', meta = null, platform = 'janitor' } = {}) {
     const apiKey = 'jcap_' + crypto.randomBytes(18).toString('base64url');
+    const platformLabel = platform === 'saucepan' ? 'Saucepan.ai' : 'JanitorAI';
     let captured = null;
     let resolveCapture = null;
     const capturePromise = new Promise(resolve => { resolveCapture = resolve; });
@@ -264,7 +285,9 @@ export async function startLocalCaptureServer({ charName = '', meta = null } = {
                 res.end(JSON.stringify({ error: { message: 'Invalid JSON' } }));
                 return;
             }
-            const parsed = parseJanitorCapturePayload(payload, charName, meta);
+            const parsed = platform === 'saucepan'
+                ? parseSaucepanCapturePayload(payload, charName, meta)
+                : parseJanitorCapturePayload(payload, charName, meta);
             if (parsed.isPing) {
                 sendOpenAiReply(req, res, Boolean(payload?.stream), payload?.model, 'ezimport local proxy OK!');
                 return;
@@ -294,7 +317,7 @@ export async function startLocalCaptureServer({ charName = '', meta = null } = {
             if (captured) return Promise.resolve(captured);
             return Promise.race([
                 capturePromise,
-                new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for JanitorAI to send the prompt to local proxy (35s).')), timeoutMs)),
+                new Promise((_, reject) => setTimeout(() => reject(new Error(`Timed out waiting for ${platformLabel} to send the prompt to capture proxy (${Math.round(timeoutMs / 1000)}s).`)), timeoutMs)),
             ]);
         },
         close: () => new Promise(resolve => {
@@ -318,7 +341,7 @@ function killOrphanProfileProcesses(profileDir) {
 
 function createApostateDriver({ profileDir }) {
     return {
-        async launch({ headless }) {
+        async launch({ headless, platform = 'janitor' }) {
             killOrphanProfileProcesses(profileDir);
             fs.mkdirSync(profileDir, { recursive: true });
             let apostate;
@@ -336,7 +359,10 @@ function createApostateDriver({ profileDir }) {
                 }
             } catch { /* ignore */ }
 
-            const opts = buildApostateLaunchOptions({ headless });
+            // Only disable web security / CSP for JanitorAI (which calls 127.0.0.1 directly from browser).
+            // Saucepan.ai calls custom providers server-side, so keeping standard web security avoids breaking login/verification checks.
+            const needCspBypass = platform !== 'saucepan';
+            const opts = buildApostateLaunchOptions({ headless, disableWebSecurity: needCspBypass });
             const context = await apostate.launchPersistentContext(profileDir, opts);
             let closed = false;
             context.on('close', () => { closed = true; });
@@ -344,19 +370,29 @@ function createApostateDriver({ profileDir }) {
             page.setDefaultTimeout(20_000);
 
             async function attachCspBypass(targetPage) {
+                if (!needCspBypass) return;
                 try {
                     const cdp = await context.newCDPSession(targetPage);
                     await cdp.send('Page.setBypassCSP', { enabled: true });
                 } catch { /* fallback to launch flags */ }
             }
-            await attachCspBypass(page);
-            context.on('page', (p) => { void attachCspBypass(p); });
+            if (needCspBypass) {
+                await attachCspBypass(page);
+                context.on('page', (p) => { void attachCspBypass(p); });
+            }
 
-            function getActivePage() {
+            function getActivePage(preferredHost = '') {
                 const openPages = context.pages().filter(p => !p.isClosed());
                 if (openPages.length === 0) return null;
-                const janitorPage = openPages.find(p => /janitorai\.com/i.test(p.url() || ''));
-                page = janitorPage || openPages[openPages.length - 1];
+                if (preferredHost) {
+                    const matched = openPages.find(p => (p.url() || '').toLowerCase().includes(preferredHost.toLowerCase()));
+                    if (matched) {
+                        page = matched;
+                        return page;
+                    }
+                }
+                const knownPage = openPages.find(p => /(?:janitorai\.com|saucepan\.ai)/i.test(p.url() || ''));
+                page = knownPage || openPages[openPages.length - 1];
                 return page;
             }
 
@@ -494,10 +530,10 @@ function createApostateDriver({ profileDir }) {
                     }
                 },
 
-                async navigate(url) {
+                async navigate(url, { waitMs = 1200 } = {}) {
                     const cur = getActivePage() || await context.newPage();
                     await cur.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-                    await sleep(1200);
+                    if (waitMs > 0) await sleep(waitMs);
                 },
 
                 async reload() {
@@ -575,24 +611,53 @@ function createApostateDriver({ profileDir }) {
                 async startNewChat() {
                     const cur = getActivePage();
                     if (!cur) throw new Error('Browser window was closed.');
-                    const startNewBtn = cur.locator('button').filter({ hasText: /^start a new chat$/i }).first();
-                    const chatWithBtn = cur.locator('button').filter({ hasText: /^chat with /i }).first();
-                    const continueBtn = cur.locator('button').filter({ hasText: /^continue latest chat$/i }).first();
 
-                    if (await startNewBtn.isVisible().catch(() => false)) {
-                        await startNewBtn.click();
-                    } else if (await chatWithBtn.isVisible().catch(() => false)) {
-                        await chatWithBtn.click();
-                    } else if (await continueBtn.isVisible().catch(() => false)) {
-                        await continueBtn.click();
-                    } else {
+                    const clickChatButton = async () => {
+                        const startNewBtn = cur.locator('button').filter({ hasText: /^start a new chat$/i }).first();
+                        const chatWithBtn = cur.locator('button').filter({ hasText: /^chat with /i }).first();
+                        const continueBtn = cur.locator('button').filter({ hasText: /^continue latest chat$/i }).first();
+
+                        if (await startNewBtn.isVisible().catch(() => false)) {
+                            await startNewBtn.scrollIntoViewIfNeeded().catch(() => {});
+                            await startNewBtn.click();
+                            return true;
+                        }
+                        if (await chatWithBtn.isVisible().catch(() => false)) {
+                            await chatWithBtn.scrollIntoViewIfNeeded().catch(() => {});
+                            await chatWithBtn.click();
+                            return true;
+                        }
+                        if (await continueBtn.isVisible().catch(() => false)) {
+                            await continueBtn.scrollIntoViewIfNeeded().catch(() => {});
+                            await continueBtn.click();
+                            return true;
+                        }
+                        return false;
+                    };
+
+                    if (!(await clickChatButton())) {
                         throw new Error('Could not find "Start a new chat" or "Chat with ..." button on character page.');
                     }
 
-                    await cur.waitForURL(/\/chats\//, { timeout: 25_000 });
-                    await cur.locator('textarea[placeholder*="Enter to send"]').first().waitFor({ state: 'visible', timeout: 25_000 });
-                    await sleep(900);
-                    return cur.url();
+                    // JanitorAI is a React SPA (history.pushState) — do NOT use waitForURL({ waitUntil: 'load' })!
+                    const deadline = Date.now() + 25_000;
+                    let retriedClick = false;
+                    const startTs = Date.now();
+                    while (Date.now() < deadline) {
+                        const onChatUrl = /\/chats\//.test(cur.url() || '');
+                        const hasTextarea = await cur.locator('textarea[placeholder*="Enter to send"]').first().isVisible().catch(() => false);
+                        if (onChatUrl && hasTextarea) {
+                            await sleep(900);
+                            return cur.url();
+                        }
+                        // If still on /characters/ after 4s (e.g. first click hit during React hydration), retry click once
+                        if (!onChatUrl && !retriedClick && Date.now() - startTs > 4000) {
+                            retriedClick = true;
+                            await clickChatButton().catch(() => {});
+                        }
+                        await sleep(350);
+                    }
+                    throw new Error('Timed out opening the new chat page on JanitorAI (25s).');
                 },
 
                 async configureTempProxy({ proxyName, proxyUrl, apiKey, modelName }) {
@@ -741,6 +806,628 @@ function createApostateDriver({ profileDir }) {
                     await sleep(1200);
                 },
 
+                /* ── Saucepan.ai Apostate Automation ──────────────────────── */
+
+                async checkSaucepanLogin({ waitForHydrationMs = 8000 } = {}) {
+                    const evalSaucepanOnce = async () => {
+                        const cur = getActivePage('saucepan.ai');
+                        if (closed || !cur) return { decided: true, loggedIn: false, challenge: false, account: null };
+                        try {
+                            return await cur.evaluate(() => {
+                                const title = document.title || '';
+                                const host = location.hostname || '';
+                                const pathName = location.pathname || '';
+                                // Still on external OAuth provider page -> keep waiting
+                                if (host && !/saucepan\.ai$/i.test(host)) {
+                                    return { decided: false, loggedIn: false, challenge: false, account: null };
+                                }
+                                const bodyText = (document.body?.innerText || '').slice(0, 700);
+                                const isChallenge = /just a moment|attention required|checking your browser/i.test(title)
+                                    || /verify you are human|checking if the site connection is secure/i.test(bodyText);
+                                if (isChallenge) return { decided: true, loggedIn: false, challenge: true, account: null };
+
+                                const onAuthPage = /^\/(?:login|signin|sign-in|auth|signup|register)/i.test(pathName);
+                                const userMenuBtn = document.querySelector('button[aria-label="Open user menu"]');
+                                const notifBtn = document.querySelector('button[data-testid="notifications-bell"][aria-label*="Notifications"]');
+                                const chatsLink = document.querySelector('a[href="/chats"]');
+                                const composer = document.querySelector('textarea[placeholder="Write something."]');
+                                const hasUserDom = !onAuthPage && Boolean(userMenuBtn || notifBtn || chatsLink || composer);
+
+                                if (hasUserDom) {
+                                    // Try to extract name from greeting h2 ("Good morning, <name>...") or avatar
+                                    let displayName = '';
+                                    const h2s = Array.from(document.querySelectorAll('h1, h2'));
+                                    for (const h of h2s) {
+                                        const gm = (h.innerText || '').trim().match(/^Good\s+(?:morning|afternoon|evening|night),\s+([^.!?\n]{1,40})/i);
+                                        if (gm) {
+                                            displayName = gm[1].trim();
+                                            break;
+                                        }
+                                    }
+                                    const avImg = userMenuBtn?.querySelector('img');
+                                    const avatarUrl = avImg?.src || '';
+                                    const initials = ((userMenuBtn?.innerText || displayName || 'S').trim().slice(0, 1) || 'S').toUpperCase();
+                                    let authToken = '';
+                                    try {
+                                        authToken = String(localStorage.getItem('hallucination/auth_token') || '').trim();
+                                    } catch { /* ignore */ }
+                                    return {
+                                        decided: true,
+                                        loggedIn: true,
+                                        challenge: false,
+                                        needsMenuHandle: true,
+                                        _token: authToken,
+                                        account: {
+                                            username: displayName || 'Saucepan User',
+                                            displayName: displayName || 'Saucepan User',
+                                            initials,
+                                            avatarUrl,
+                                        },
+                                    };
+                                }
+
+                                const hasLoginBtn = Array.from(document.querySelectorAll('a, button')).some(el =>
+                                    /^(?:log\s*in|sign\s*in)$/i.test((el.innerText || '').trim())
+                                );
+                                return {
+                                    decided: Boolean(onAuthPage || hasLoginBtn),
+                                    loggedIn: false,
+                                    challenge: false,
+                                    account: null,
+                                };
+                            });
+                        } catch {
+                            return { decided: false, loggedIn: false, challenge: false, account: null };
+                        }
+                    };
+
+                    const deadline = Date.now() + Math.max(0, waitForHydrationMs);
+                    let last = await evalSaucepanOnce();
+                    while (!last?.decided && Date.now() < deadline) {
+                        await sleep(250);
+                        last = await evalSaucepanOnce();
+                    }
+                    return last || { loggedIn: false, challenge: false, account: null };
+                },
+
+                async readSaucepanCompanionPage({ includeScenarios = true } = {}) {
+                    const cur = getActivePage('saucepan.ai');
+                    if (!cur) throw new Error('Browser window was closed.');
+
+                    const deadline = Date.now() + 20_000;
+                    while (Date.now() < deadline) {
+                        const probe = await cur.evaluate(() => {
+                            const title = document.title || '';
+                            const bodyText = (document.body?.innerText || '').slice(0, 1500);
+                            if (/404|not found/i.test(title) || /companion not found|page not found|does not exist/i.test(bodyText)) {
+                                return { state: 'not_found' };
+                            }
+                            if (/^\/(?:login|signin|sign-in|auth)/i.test(location.pathname || '')) {
+                                return { state: 'login_required' };
+                            }
+                            const main = document.querySelector('main');
+                            const h1 = main?.querySelector('h1') || document.querySelector('h1');
+                            const hasNewChatBtn = Array.from(document.querySelectorAll('button')).some(b =>
+                                /^(?:new chat|your chats)/i.test((b.innerText || '').trim())
+                            );
+                            if (!h1 || !hasNewChatBtn) return { state: 'loading' };
+
+                            const name = (h1.innerText || '').trim();
+                            const avEl = main?.querySelector('img[alt="Portrait 1"]')
+                                || main?.querySelector('img[src^="https://saucepan.ai/cdn/"]')
+                                || document.querySelector('img[src*="saucepan.ai/cdn/"]');
+                            const avatarUrl = avEl?.src || '';
+
+                            // Creator handle (@username)
+                            let creator = '';
+                            const creatorLink = main?.querySelector('a[href^="/u/"], a[href^="/user/"], a[href^="/profile/"]');
+                            if (creatorLink && (creatorLink.innerText || '').trim()) {
+                                creator = (creatorLink.innerText || '').trim();
+                            } else {
+                                const spans = Array.from((main || document).querySelectorAll('span, a'));
+                                for (const s of spans) {
+                                    const t = (s.textContent || '').trim();
+                                    if (/^@[A-Za-z0-9_.-]{2,40}$/.test(t)) {
+                                        creator = t;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            const tags = Array.from((main || document).querySelectorAll('a[href^="/search/tag/"]'))
+                                .map(a => (a.innerText || '').trim())
+                                .filter(Boolean);
+
+                            // Scrape full public companion description / bio / creator notes from <main>
+                            const IGNORE_LINES = new Set([
+                                name,
+                                creator,
+                                'New chat',
+                                'Share',
+                                'Report',
+                                'View First Message',
+                                'Details',
+                                'Custom providers',
+                                'Follow',
+                                'Following',
+                                'Favorite',
+                                'Favorited',
+                                ...tags,
+                            ]);
+                            const descParts = [];
+                            if (main) {
+                                const clone = main.cloneNode(true);
+                                clone.querySelectorAll('button, nav, svg, img, script, style, select, input, a[href^="/search/tag/"]').forEach(el => el.remove());
+                                clone.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
+                                clone.querySelectorAll('p, div, h1, h2, h3, h4, h5, h6, li, section, article, blockquote, hr').forEach(el => {
+                                    el.prepend('\n');
+                                    el.append('\n');
+                                });
+                                const rawLines = (clone.textContent || '')
+                                    .split(/\r?\n/)
+                                    .map(l => l.trim())
+                                    .filter(Boolean);
+                                for (const line of rawLines) {
+                                    if (IGNORE_LINES.has(line)) continue;
+                                    if (/^\d+\/\d+$/.test(line)) continue;
+                                    if (/^View \d+ scenarios?$/i.test(line)) continue;
+                                    if (/^Your Chats\s*\d*$/i.test(line)) continue;
+                                    if (/^Posted:\s*/i.test(line) && line.length < 40) continue;
+                                    if (/^Preset:?$/i.test(line) || /^None$/i.test(line)) continue;
+                                    if (/^\d+(?:\.\d+)?[kKmM]?\s*(?:chats?|messages?|likes?|favorites?|views?)?$/i.test(line)) continue;
+                                    if (/^(?:Updated|Created)\s+/i.test(line) && line.length < 40) continue;
+                                    if (!descParts.includes(line)) descParts.push(line);
+                                }
+                            }
+
+                            return {
+                                state: 'ready',
+                                name,
+                                avatarUrl,
+                                creator,
+                                tags: Array.from(new Set(tags)),
+                                descriptionPlain: descParts.join('\n').slice(0, 6000),
+                            };
+                        }).catch(() => ({ state: 'loading' }));
+
+                        if (probe.state === 'not_found') {
+                            throw new Error('Companion not found on Saucepan.ai (404) — it may be private or deleted.');
+                        }
+                        if (probe.state === 'login_required') {
+                            throw new Error('Saucepan.ai redirected to login for this companion.');
+                        }
+                        if (probe.state === 'ready') {
+                            let startingMessages = [];
+                            if (includeScenarios) {
+                                try {
+                                    const scenBtn = cur.locator('button[data-sauce-button]:has(svg[data-saucepan-icon="scenario"]), button[data-sauce-button]:has(svg[data-saucepan-icon="chat"])').first();
+                                    if (await scenBtn.isVisible().catch(() => false)) {
+                                        await scenBtn.click();
+                                        const dlg = cur.locator('[role="dialog"]').first();
+                                        if (await dlg.waitFor({ state: 'visible', timeout: 4_000 }).then(() => true).catch(() => false)) {
+                                            await sleep(120);
+                                            for (let step = 0; step < 6; step++) {
+                                                const msgText = await dlg.evaluate((el) => {
+                                                    const clone = el.cloneNode(true);
+                                                    clone.querySelectorAll('button, select, header, svg').forEach(n => n.remove());
+                                                    clone.querySelectorAll('br').forEach(n => n.replaceWith('\n'));
+                                                    clone.querySelectorAll('p, div, h1, h2, h3, h4, h5, h6, li, blockquote, hr').forEach(n => {
+                                                        n.prepend('\n');
+                                                        n.append('\n');
+                                                    });
+                                                    const lines = (clone.textContent || '').split(/\r?\n/).map(l => l.trim());
+                                                    const filtered = lines.filter(l =>
+                                                        l && !/^Choose your starting scenario$/i.test(l)
+                                                        && !/^This message can be edited in the chat$/i.test(l)
+                                                        && !/^Scenario \d+ of \d+$/i.test(l)
+                                                        && !/^Preset:?$/i.test(l)
+                                                        && !/^None$/i.test(l)
+                                                    );
+                                                    return filtered.join('\n\n').trim();
+                                                }).catch(() => '');
+                                                if (msgText && !startingMessages.includes(msgText)) {
+                                                    startingMessages.push(msgText);
+                                                }
+                                                const nextBtn = dlg.locator('button').filter({ hasText: /^Next$/i }).first();
+                                                if (!(await nextBtn.isVisible().catch(() => false)) || await nextBtn.isDisabled().catch(() => true)) {
+                                                    break;
+                                                }
+                                                await nextBtn.click();
+                                                await sleep(100);
+                                            }
+                                            await cur.keyboard.press('Escape').catch(() => {});
+                                        }
+                                    }
+                                } catch { /* ignore */ }
+                            }
+
+                            let authToken = '';
+                            try {
+                                authToken = await cur.evaluate(() => String(localStorage.getItem('hallucination/auth_token') || '').trim()).catch(() => '');
+                            } catch { /* ignore */ }
+
+                            return {
+                                name: probe.name,
+                                avatarUrl: probe.avatarUrl,
+                                creator: probe.creator,
+                                tags: probe.tags,
+                                descriptionPlain: probe.descriptionPlain,
+                                startingMessages,
+                                _token: authToken,
+                            };
+                        }
+                        await sleep(150);
+                    }
+                    throw new Error('Timed out loading the companion page on Saucepan.ai (20s).');
+                },
+
+                async deleteSaucepanProvider(providerName) {
+                    const cur = getActivePage('saucepan.ai') || await context.newPage();
+                    if (!/saucepan\.ai\/settings\/providers/i.test(cur.url() || '')) {
+                        await cur.goto('https://saucepan.ai/settings/providers', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+                    }
+                    await cur.locator('button').filter({ hasText: /^Add Provider$/i }).first().waitFor({ state: 'visible', timeout: 12_000 }).catch(() => {});
+                    await sleep(200);
+
+                    // Find the card containing button[aria-label="Edit <providerName>"] and click its "More actions" button
+                    const editBtn = cur.locator(`button[aria-label="Edit ${providerName}"]`).first();
+                    if (!(await editBtn.isVisible().catch(() => false))) {
+                        return false;
+                    }
+
+                    const openedMenu = await cur.evaluate((name) => {
+                        const edit = document.querySelector(`button[aria-label="Edit ${name}"]`);
+                        if (!edit) return false;
+                        let node = edit.parentElement;
+                        for (let i = 0; i < 6 && node; i++) {
+                            const more = node.querySelector('button[aria-label="More actions"]');
+                            if (more) {
+                                more.click();
+                                return true;
+                            }
+                            node = node.parentElement;
+                        }
+                        return false;
+                    }, providerName);
+
+                    if (!openedMenu) return false;
+                    await sleep(180);
+
+                    const delItem = cur.locator('button[role="menuitem"][data-dropdown-action="true"]').filter({ hasText: /^Delete$/i }).first();
+                    await delItem.waitFor({ state: 'visible', timeout: 5_000 });
+                    const onDlg = (d) => { void d.accept().catch(() => {}); };
+                    cur.on('dialog', onDlg);
+                    try {
+                        await delItem.click();
+                        await sleep(200);
+
+                        // Confirm deletion if a React modal confirmation dialog appears
+                        await cur.evaluate(() => {
+                            const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"]');
+                            for (const dlg of dialogs) {
+                                const btn = Array.from(dlg.querySelectorAll('button')).find(b =>
+                                    /^(?:delete|confirm|yes|remove)$/i.test((b.innerText || '').trim()) && !b.disabled
+                                );
+                                if (btn) {
+                                    btn.click();
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }).catch(() => {});
+
+                        await editBtn.waitFor({ state: 'hidden', timeout: 6_000 }).catch(() => {});
+                        await sleep(200);
+                    } finally {
+                        cur.off('dialog', onDlg);
+                    }
+                    return true;
+                },
+
+                async addSaucepanProvider({ providerName, proxyUrl, apiKey, modelName }) {
+                    const cur = getActivePage('saucepan.ai') || await context.newPage();
+                    if (!/saucepan\.ai\/settings\/providers/i.test(cur.url() || '')) {
+                        await cur.goto('https://saucepan.ai/settings/providers', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+                    }
+                    const addBtn = cur.locator('button').filter({ hasText: /^Add Provider$/i }).first();
+                    await addBtn.waitFor({ state: 'visible', timeout: 15_000 });
+                    await sleep(150);
+
+                    // Clean up any leftover temporary provider from a previous aborted run
+                    const existingEdit = cur.locator(`button[aria-label="Edit ${providerName}"]`).first();
+                    if (await existingEdit.isVisible().catch(() => false)) {
+                        await this.deleteSaucepanProvider(providerName).catch(() => {});
+                    }
+
+                    await addBtn.click();
+                    const dialog = cur.locator('[role="dialog"]').first();
+                    await dialog.waitFor({ state: 'visible', timeout: 10_000 });
+
+                    const customOpt = dialog.locator('button').filter({ hasText: /Custom\s*\(OpenAI-compatible\)/i }).first();
+                    await customOpt.waitFor({ state: 'visible', timeout: 10_000 });
+                    await customOpt.click();
+
+                    const keyInput = dialog.locator('input[name="provider-api-key"]').first();
+                    await keyInput.waitFor({ state: 'visible', timeout: 10_000 });
+                    await keyInput.fill(apiKey);
+
+                    const urlInput = dialog.locator('input[type="url"]').first();
+                    await urlInput.fill(proxyUrl);
+
+                    // Check "Use URL verbatim" so Saucepan calls our exact /v1/chat/completions endpoint
+                    const verbatimCb = dialog.locator('input[type="checkbox"]').first();
+                    if (await verbatimCb.isVisible().catch(() => false)) {
+                        if (!(await verbatimCb.isChecked().catch(() => false))) {
+                            await verbatimCb.check().catch(async () => { await verbatimCb.click(); });
+                        }
+                    }
+
+                    // IMPORTANT: Fill Configuration Name BEFORE Model ID because Saucepan dynamically changes
+                    // Configuration Name's placeholder from "Your API Config (optional)" to s.model_id!
+                    let nameInput = dialog.locator('input[placeholder*="Your API Config" i], input[placeholder*="optional" i]').first();
+                    if (!(await nameInput.isVisible().catch(() => false))) {
+                        nameInput = dialog.locator('input[type="text"]').nth(1);
+                    }
+                    if (await nameInput.isVisible().catch(() => false)) {
+                        await nameInput.fill(providerName);
+                    }
+
+                    const modelInput = dialog.locator('input[placeholder="model-id"], input[name*="model" i]').first();
+                    if (await modelInput.isVisible().catch(() => false)) {
+                        await modelInput.fill(modelName);
+                    }
+                    await sleep(120);
+
+                    // Accept Saucepan's native window.confirm("You haven't successfully tested this configuration... Save anyway?")
+                    const onDlg = (d) => { void d.accept().catch(() => {}); };
+                    cur.on('dialog', onDlg);
+                    try {
+                        const submitBtn = dialog.locator('button').filter({ hasText: /^Add Provider$/i }).last();
+                        await submitBtn.waitFor({ state: 'visible', timeout: 8_000 });
+                        await submitBtn.click();
+
+                        const closedOk = await dialog.waitFor({ state: 'hidden', timeout: 10_000 }).then(() => true).catch(() => false);
+                        if (!closedOk) {
+                            const dlgErr = await dialog.evaluate(el => {
+                                const alertEl = el.querySelector('[role="alert"]');
+                                return (alertEl?.innerText || '').trim();
+                            }).catch(() => '');
+                            if (dlgErr) {
+                                throw new Error(`Saucepan rejected provider config: ${dlgErr}`);
+                            }
+                        }
+                    } finally {
+                        cur.off('dialog', onDlg);
+                    }
+
+                    const savedEdit = cur.locator(`button[aria-label="Edit ${providerName}"]`).first();
+                    const savedText = cur.locator('main, body').getByText(providerName, { exact: false }).first();
+                    const saved = await Promise.race([
+                        savedEdit.waitFor({ state: 'visible', timeout: 10_000 }).then(() => true).catch(() => false),
+                        savedText.waitFor({ state: 'visible', timeout: 10_000 }).then(() => true).catch(() => false),
+                    ]);
+                    if (!saved) {
+                        throw new Error(`Temporary provider "${providerName}" did not appear on Saucepan.ai after saving.`);
+                    }
+                    await sleep(150);
+                },
+
+                async startNewSaucepanChat({ fromExistingChat = false } = {}) {
+                    const cur = getActivePage('saucepan.ai');
+                    if (!cur) throw new Error('Browser window was closed.');
+
+                    // If we are inside an existing /chat/<uuid>/chat page, open the Detail panel first to access "New chat"
+                    if (fromExistingChat || /saucepan\.ai\/chat\//i.test(cur.url() || '')) {
+                        const detailBtn = cur.locator('button[data-sauce-button][aria-label="Detail"], button[aria-label="Detail"]').first();
+                        if (await detailBtn.isVisible().catch(() => false)) {
+                            await detailBtn.click();
+                            await sleep(600);
+                        }
+                    }
+
+                    const beforeUrl = cur.url() || '';
+
+                    // Wait for Saucepan React SPA to finish rendering the action buttons ("New chat" / "Your Chats")
+                    const readyDeadline = Date.now() + 18_000;
+                    while (Date.now() < readyDeadline) {
+                        const hasNew = await cur.locator('button').filter({ hasText: /^New chat$/i }).first().isVisible().catch(() => false);
+                        const hasHist = await cur.locator('button[data-sauce-button]:has(svg[data-saucepan-icon="history"])').first().isVisible().catch(() => false);
+                        if (hasNew || hasHist) break;
+                        await sleep(350);
+                    }
+
+                    const clickNewChat = async () => {
+                        // Prefer exact "New chat" button (works identically for 0 prior chats AND >0 prior chats!)
+                        const newChatBtn = cur.locator('button[data-sauce-button]').filter({ hasText: /^New chat$/i }).first();
+                        if (await newChatBtn.isVisible().catch(() => false)) {
+                            await newChatBtn.scrollIntoViewIfNeeded().catch(() => {});
+                            await newChatBtn.click();
+                            return true;
+                        }
+                        const anyNewChat = cur.locator('button').filter({ hasText: /^New chat$/i }).first();
+                        if (await anyNewChat.isVisible().catch(() => false)) {
+                            await anyNewChat.scrollIntoViewIfNeeded().catch(() => {});
+                            await anyNewChat.click();
+                            return true;
+                        }
+                        // Fallback: open "Your Chats" modal and click "Start New Chat"
+                        const yourChatsBtn = cur.locator('button[data-sauce-button]:has(svg[data-saucepan-icon="history"])').first();
+                        if (await yourChatsBtn.isVisible().catch(() => false)) {
+                            await yourChatsBtn.click();
+                            const startNewModalBtn = cur.locator('[role="dialog"] button').filter({ hasText: /^Start New Chat$/i }).first();
+                            await startNewModalBtn.waitFor({ state: 'visible', timeout: 8_000 });
+                            await startNewModalBtn.click();
+                            return true;
+                        }
+                        return false;
+                    };
+
+                    if (!(await clickNewChat())) {
+                        throw new Error('Could not find "New chat" button on Saucepan.ai companion page.');
+                    }
+
+                    // Poll SPA navigation cleanly (no waitForURL load hang!) and handle multi-scenario modal if it pops up
+                    const deadline = Date.now() + 25_000;
+                    const startTs = Date.now();
+                    let retried = false;
+                    let clickedScenarioStart = false;
+                    while (Date.now() < deadline) {
+                        const nowUrl = cur.url() || '';
+                        const isChatUrl = /saucepan\.ai\/chat\/[^/]+\/chat/i.test(nowUrl);
+                        const changedFromOldChat = !fromExistingChat || nowUrl !== beforeUrl;
+                        const hasComposer = await cur.locator('textarea[placeholder="Write something."]').first().isVisible().catch(() => false);
+                        if (isChatUrl && changedFromOldChat && hasComposer) {
+                            await sleep(250);
+                            return nowUrl;
+                        }
+
+                        // Multi-scenario companions may open "Choose your starting scenario" dialog with a "Start Chat" button
+                        if (!clickedScenarioStart) {
+                            const startChatDlgBtn = cur.locator('[role="dialog"] button').filter({ hasText: /^(?:Start Chat|Start New Chat)$/i }).first();
+                            if (await startChatDlgBtn.isVisible().catch(() => false)) {
+                                clickedScenarioStart = true;
+                                await startChatDlgBtn.click().catch(() => {});
+                            }
+                        }
+
+                        if (!isChatUrl && !retried && Date.now() - startTs > 3500) {
+                            retried = true;
+                            await clickNewChat().catch(() => {});
+                        }
+                        await sleep(180);
+                    }
+                    throw new Error('Timed out opening a new chat on Saucepan.ai (25s).');
+                },
+
+                async selectSaucepanModel(providerName) {
+                    const cur = getActivePage('saucepan.ai');
+                    if (!cur) throw new Error('Browser window was closed.');
+
+                    await cur.locator('textarea[placeholder="Write something."]').first().waitFor({ state: 'visible', timeout: 15_000 });
+                    await sleep(150);
+
+                    // Click the bottom-left model/control selector button in the chat composer bar
+                    const clickedSelector = await cur.evaluate(() => {
+                        const ta = document.querySelector('textarea[placeholder="Write something."]');
+                        if (!ta) return false;
+                        let container = ta.parentElement;
+                        for (let i = 0; i < 6 && container; i++) {
+                            const btns = Array.from(container.querySelectorAll('button[data-sauce-button], button'));
+                            const candidate = btns.find(b => {
+                                const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                                if (/send|response instructions|command|open editor|attach|upload|emoji|close|copy|retry|regenerate/i.test(aria)) {
+                                    return false;
+                                }
+                                const txt = (b.innerText || '').trim();
+                                const hasSvg = Boolean(b.querySelector('svg'));
+                                return hasSvg && txt.length > 0 && txt.length < 60 && b.offsetParent !== null;
+                            });
+                            if (candidate) {
+                                candidate.click();
+                                return true;
+                            }
+                            container = container.parentElement;
+                        }
+                        return false;
+                    });
+
+                    if (!clickedSelector) {
+                        throw new Error('Could not find the model/control selector icon on the Saucepan.ai chat box.');
+                    }
+
+                    const dialog = cur.locator('[role="dialog"], [data-modal="true"]').first();
+                    await dialog.waitFor({ state: 'visible', timeout: 8_000 });
+                    await sleep(150);
+
+                    // Locate custom provider under "API Provider Configs"
+                    let item = dialog.locator(`[data-selectable-item="true"]:has(span[title="${providerName}"])`).first();
+                    if (!(await item.isVisible().catch(() => false))) {
+                        item = dialog.locator('[data-selectable-item="true"]').filter({ hasText: providerName }).first();
+                    }
+                    if (!(await item.isVisible().catch(() => false))) {
+                        await cur.keyboard.press('Escape').catch(() => {});
+                        throw new Error(`Custom provider "${providerName}" is not available for this companion — the creator disabled "Allow custom providers" (Vetted Models Only).`);
+                    }
+
+                    // Check if the item is disabled / disallowed for this companion (e.g. vetted_only companion)
+                    const itemState = await item.evaluate((el) => {
+                        const ariaDis = el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled');
+                        const style = window.getComputedStyle(el);
+                        const cursorNotAllowed = style.cursor === 'not-allowed' || style.pointerEvents === 'none';
+                        const txt = (el.innerText || '').toLowerCase();
+                        return {
+                            disabled: ariaDis || cursorNotAllowed || /not allowed|vetted|unavailable|disabled/.test(txt),
+                            text: (el.innerText || '').trim(),
+                        };
+                    }).catch(() => ({ disabled: false, text: '' }));
+
+                    if (itemState.disabled) {
+                        await cur.keyboard.press('Escape').catch(() => {});
+                        throw new Error(`This Saucepan.ai companion has "Allow custom providers" disabled by the creator (Vetted Models Only) — "${providerName}" cannot be selected.`);
+                    }
+
+                    await item.scrollIntoViewIfNeeded().catch(() => {});
+                    await item.click({ timeout: 4_000 }).catch(async () => {
+                        await item.evaluate(el => el.click()).catch(() => {});
+                    });
+
+                    // Verify the Select Model modal actually closed! If it stayed open, the provider was NOT selectable!
+                    let closed = await dialog.waitFor({ state: 'hidden', timeout: 2_500 }).then(() => true).catch(() => false);
+                    if (!closed) {
+                        // Retry click once via DOM in case focus shifted, then verify
+                        await item.evaluate(el => el.click()).catch(() => {});
+                        closed = await dialog.waitFor({ state: 'hidden', timeout: 2_000 }).then(() => true).catch(() => false);
+                    }
+                    if (!closed) {
+                        await cur.keyboard.press('Escape').catch(() => {});
+                        await dialog.waitFor({ state: 'hidden', timeout: 1_500 }).catch(() => {});
+                        throw new Error(`Could not select "${providerName}" in Select Model — this companion likely has "Allow custom providers" disabled (Vetted Models Only).`);
+                    }
+                    await sleep(200);
+                },
+
+                async sendSaucepanMessage(text) {
+                    const cur = getActivePage('saucepan.ai');
+                    if (!cur) throw new Error('Browser window was closed.');
+                    // Ensure no stray modal/popover is blocking the composer
+                    const openModal = cur.locator('[data-modal="true"], [role="dialog"]').first();
+                    if (await openModal.isVisible().catch(() => false)) {
+                        await cur.keyboard.press('Escape').catch(() => {});
+                        await sleep(150);
+                    }
+                    const ta = cur.locator('textarea[placeholder="Write something."]').first();
+                    await ta.waitFor({ state: 'visible', timeout: 10_000 });
+                    await ta.fill(text);
+                    await sleep(150);
+                    const sendBtn = cur.locator('button[aria-label="Send message"]').first();
+                    if (await sendBtn.isVisible().catch(() => false)) {
+                        if (await sendBtn.isDisabled().catch(() => true)) {
+                            await ta.press('Space');
+                            await sleep(120);
+                        }
+                        await sendBtn.click();
+                    } else {
+                        await ta.press('Control+Enter');
+                    }
+                },
+
+                async retrySendSaucepanIfNeeded(text) {
+                    const cur = getActivePage('saucepan.ai');
+                    if (!cur) return;
+                    const ta = cur.locator('textarea[placeholder="Write something."]').first();
+                    const curVal = await ta.inputValue().catch(() => '');
+                    if (!curVal.trim()) {
+                        await ta.fill(text).catch(() => {});
+                        await sleep(250);
+                    }
+                    const sendBtn = cur.locator('button[aria-label="Send message"]').first();
+                    if (await sendBtn.isVisible().catch(() => false) && !(await sendBtn.isDisabled().catch(() => true))) {
+                        await sendBtn.click().catch(() => {});
+                    } else {
+                        await ta.press('Control+Enter').catch(() => {});
+                    }
+                },
+
                 async close() {
                     closed = true;
                     await context.close().catch(() => {});
@@ -753,50 +1440,100 @@ function createApostateDriver({ profileDir }) {
 /* ── Auto-Importer State Machine ────────────────────────────────────── */
 
 export function createBrowserAutoImporter({
+    binDir = '',
     profileDir = '',
     sessionFile = '',
     driver = null,
+    tunnelFactory = null,
     loginPollMs = 1500,
     loginTimeoutMs = 5 * 60_000,
     settleAfterLoginMs = 2000,
 } = {}) {
     const activeDriver = driver || createApostateDriver({ profileDir });
+    const startTunnelFn = tunnelFactory || ((localPort) => startQuickTunnel(localPort, { binDir }));
     let activeBrowser = null;
     let activeLocalServer = null;
+    let activeTunnel = null;
     let cancelled = false;
     let checkingSession = false;
+    let saucepanAuthToken = ''; // In-memory only — NEVER persisted to session-info.json or sent to frontend
+    let previewBrowser = null;
+    let previewIdleTimer = null;
+    let previewQueue = Promise.resolve();
+    const previewCache = new Map();
 
-    function loadSavedSession() {
-        const empty = {
-            headlessReady: null,
-            loggedIn: false,
-            challenge: false,
-            account: null,
-            checkedAt: 0,
-            error: '',
-        };
-        if (!sessionFile || !fs.existsSync(sessionFile)) return empty;
-        try {
-            const parsed = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
-            return { ...empty, ...parsed };
-        } catch {
-            return empty;
+    async function closePreviewBrowser() {
+        if (previewIdleTimer) {
+            clearTimeout(previewIdleTimer);
+            previewIdleTimer = null;
+        }
+        if (previewBrowser) {
+            const pb = previewBrowser;
+            previewBrowser = null;
+            await pb.close().catch(() => {});
         }
     }
 
-    function saveSession(next) {
-        sessionInfo = { ...sessionInfo, ...next };
+    function bumpPreviewIdleTimer() {
+        if (previewIdleTimer) clearTimeout(previewIdleTimer);
+        previewIdleTimer = setTimeout(() => {
+            void closePreviewBrowser();
+        }, 45_000);
+        previewIdleTimer.unref?.();
+    }
+
+    const emptyPlatformSession = () => ({
+        headlessReady: null,
+        loggedIn: false,
+        challenge: false,
+        account: null,
+        checkedAt: 0,
+        error: '',
+    });
+
+    function loadSavedSessions() {
+        const defaults = {
+            janitor: emptyPlatformSession(),
+            saucepan: emptyPlatformSession(),
+        };
+        if (!sessionFile || !fs.existsSync(sessionFile)) return defaults;
+        try {
+            const parsed = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+            if (parsed?.sessions && typeof parsed.sessions === 'object') {
+                return {
+                    janitor: { ...emptyPlatformSession(), ...(parsed.sessions.janitor || {}) },
+                    saucepan: { ...emptyPlatformSession(), ...(parsed.sessions.saucepan || {}) },
+                };
+            }
+            // Legacy flat session-info.json -> migrate into janitor slot
+            return {
+                janitor: { ...emptyPlatformSession(), ...parsed },
+                saucepan: emptyPlatformSession(),
+            };
+        } catch {
+            return defaults;
+        }
+    }
+
+    let sessions = loadSavedSessions();
+
+    function savePlatformSession(platform, next) {
+        const key = platform === 'saucepan' ? 'saucepan' : 'janitor';
+        sessions[key] = { ...sessions[key], ...next };
         if (!sessionFile) return;
         try {
             fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
-            fs.writeFileSync(sessionFile, JSON.stringify(sessionInfo, null, 2), 'utf8');
+            const payload = {
+                ...sessions.janitor,
+                sessions,
+            };
+            fs.writeFileSync(sessionFile, JSON.stringify(payload, null, 2), 'utf8');
         } catch { /* ignore */ }
     }
 
-    let sessionInfo = loadSavedSession();
-
     let state = {
         status: 'idle',
+        platform: 'janitor',
         step: '',
         stepKey: '',
         progress: 0,
@@ -836,12 +1573,22 @@ export function createBrowserAutoImporter({
             ...state,
             engine: 'apostate',
             checkingSession,
-            session: { ...sessionInfo },
+            session: { ...sessions.janitor },
+            sessions: {
+                janitor: { ...sessions.janitor },
+                saucepan: { ...sessions.saucepan },
+            },
             hasProfile: Boolean(profileDir && fs.existsSync(profileDir) && fs.readdirSync(profileDir).length > 0),
         };
     }
 
     async function cleanup() {
+        await closePreviewBrowser();
+        if (activeTunnel) {
+            const t = activeTunnel;
+            activeTunnel = null;
+            await t.stop?.().catch(() => {});
+        }
         if (activeBrowser) {
             const b = activeBrowser;
             activeBrowser = null;
@@ -863,29 +1610,42 @@ export function createBrowserAutoImporter({
         return getStatus();
     }
 
-    async function checkSession({ force = false } = {}) {
-        if (checkingSession) return { ...sessionInfo };
+    async function checkSession({ platform = 'janitor', force = false } = {}) {
+        const plat = platform === 'saucepan' ? 'saucepan' : 'janitor';
+        if (checkingSession) return { ...sessions[plat] };
         if (!force && (state.status === 'running' || state.status === 'waiting_login')) {
-            return { ...sessionInfo };
+            return { ...sessions[plat] };
         }
 
         checkingSession = true;
+        await closePreviewBrowser();
         let browser = null;
         try {
-            browser = await activeDriver.launch({ headless: true });
-            await browser.navigate('https://janitorai.com/');
-            const chk = await browser.checkLogin();
-            saveSession({
+            browser = await activeDriver.launch({ headless: true, platform: plat });
+            const homeUrl = plat === 'saucepan' ? 'https://saucepan.ai/home' : 'https://janitorai.com/';
+            await browser.navigate(homeUrl, { waitMs: 200 });
+            const chk = plat === 'saucepan'
+                ? await browser.checkSaucepanLogin()
+                : await browser.checkLogin();
+            if (plat === 'saucepan' && chk?._token) {
+                saucepanAuthToken = String(chk._token);
+            } else if (plat === 'saucepan' && !chk?.loggedIn) {
+                saucepanAuthToken = '';
+            }
+            const defaultAcct = plat === 'saucepan'
+                ? { username: 'Saucepan User', displayName: 'Saucepan User', initials: 'S' }
+                : { username: 'JanitorAI User', displayName: 'JanitorAI User', initials: 'J' };
+            savePlatformSession(plat, {
                 headlessReady: !chk?.challenge,
                 loggedIn: Boolean(chk?.loggedIn),
                 challenge: Boolean(chk?.challenge),
-                account: chk?.loggedIn ? (chk.account || { username: 'JanitorAI User', displayName: 'JanitorAI User', initials: 'J' }) : null,
+                account: chk?.loggedIn ? (chk.account || defaultAcct) : null,
                 checkedAt: Date.now(),
                 error: chk?.challenge ? 'Apostate headless hit a browser verification screen (Cloudflare).' : '',
             });
-            return { ...sessionInfo };
+            return { ...sessions[plat] };
         } catch (err) {
-            saveSession({
+            savePlatformSession(plat, {
                 headlessReady: false,
                 loggedIn: false,
                 challenge: false,
@@ -893,37 +1653,53 @@ export function createBrowserAutoImporter({
                 checkedAt: Date.now(),
                 error: err.message || 'Failed to launch Apostate headless.',
             });
-            return { ...sessionInfo };
+            return { ...sessions[plat] };
         } finally {
             checkingSession = false;
             if (browser) await browser.close().catch(() => {});
         }
     }
 
-    async function openLoginWindow() {
+    async function openLoginWindow({ platform = 'janitor' } = {}) {
+        const plat = platform === 'saucepan' ? 'saucepan' : 'janitor';
+        const siteLabel = plat === 'saucepan' ? 'Saucepan.ai' : 'JanitorAI';
+        const homeUrl = plat === 'saucepan' ? 'https://saucepan.ai/home' : 'https://janitorai.com/';
+
+        if (state.status === 'running' || state.status === 'waiting_login') {
+            throw new Error('Another import or login is already in progress. Wait for it to finish or click Cancel first.');
+        }
+
         cancelled = false;
+        state = { ...state, platform: plat };
         // Update status synchronously BEFORE awaiting cleanup() so HTTP response immediately reflects waiting_login
-        setStep('Opening Apostate browser window for JanitorAI login...', 20, 'waiting_login');
+        setStep(`Opening Apostate browser window for ${siteLabel} login...`, 20, 'waiting_login');
         await cleanup();
 
         let detectedInVisible = false;
         let visibleAccount = null;
 
         try {
-            const browser = await activeDriver.launch({ headless: false });
+            const browser = await activeDriver.launch({ headless: false, platform: plat });
             activeBrowser = browser;
-            await browser.navigate('https://janitorai.com/');
+            await browser.navigate(homeUrl, { waitMs: 200 });
 
             const deadline = Date.now() + loginTimeoutMs;
             while (!cancelled && Date.now() < deadline) {
                 if (typeof browser.isClosed === 'function' && browser.isClosed()) {
                     break;
                 }
-                const chk = await browser.checkLogin({ waitForHydrationMs: 0 }).catch(() => ({ loggedIn: false }));
+                const chk = (plat === 'saucepan'
+                    ? await browser.checkSaucepanLogin({ waitForHydrationMs: 0 }).catch(() => ({ loggedIn: false }))
+                    : await browser.checkLogin({ waitForHydrationMs: 0 }).catch(() => ({ loggedIn: false })));
                 if (chk?.loggedIn) {
+                    if (plat === 'saucepan' && chk._token) saucepanAuthToken = String(chk._token);
                     detectedInVisible = true;
-                    visibleAccount = chk.account || { username: 'JanitorAI User', displayName: 'JanitorAI User', initials: 'J' };
-                    setStep(`Detected "@${visibleAccount.username}"! Flushing cookies & closing login window...`, 75, 'waiting_login');
+                    visibleAccount = chk.account || {
+                        username: `${siteLabel} User`,
+                        displayName: `${siteLabel} User`,
+                        initials: siteLabel.slice(0, 1),
+                    };
+                    setStep(`${siteLabel} account detected! Flushing cookies & closing login window...`, 75, 'waiting_login');
                     if (settleAfterLoginMs > 0) await sleep(settleAfterLoginMs);
                     break;
                 }
@@ -944,28 +1720,27 @@ export function createBrowserAutoImporter({
         }
 
         // Always verify persisted session in headless Apostate right after login window closes!
-        setStep('Verifying saved session in headless Apostate...', 90, 'running');
-        const verified = await checkSession({ force: true });
+        setStep(`Verifying saved ${siteLabel} session in headless Apostate...`, 90, 'running');
+        const verified = await checkSession({ platform: plat, force: true });
         if (verified?.loggedIn) {
-            const uname = verified.account?.username || visibleAccount?.username || 'JanitorAI User';
-            setStep(`Verified "@${uname}" in headless Apostate! Ready for silent background auto-import.`, 100, 'idle');
-            return { loggedIn: true, account: verified.account, verified: true };
+            setStep(`${siteLabel} account verified & ready in headless Apostate!`, 100, 'idle');
+            return { loggedIn: true, account: verified.account, verified: true, platform: plat };
         }
 
         if (detectedInVisible) {
             setStep(
                 verified?.challenge
-                    ? 'Logged in, but headless mode hit a verification screen. Try again or use Proxy (cloudflared).'
-                    : 'Login window closed, but session did not persist in headless check. Please try logging in again.',
+                    ? `Logged in to ${siteLabel}, but headless mode hit a verification screen. Try again.`
+                    : `Login window closed, but ${siteLabel} session did not persist in headless check. Please try logging in again.`,
                 0,
                 'error'
             );
             state.error = verified?.error || 'Session did not persist after closing login window.';
-            return { loggedIn: false, verified: false };
+            return { loggedIn: false, verified: false, platform: plat };
         }
 
         setStep('Login window closed before signing in.', 0, 'idle');
-        return { loggedIn: false, verified: false };
+        return { loggedIn: false, verified: false, platform: plat };
     }
 
     async function clearSession() {
@@ -987,38 +1762,492 @@ export function createBrowserAutoImporter({
         if (sessionFile && fs.existsSync(sessionFile)) {
             try { fs.unlinkSync(sessionFile); } catch { /* ignore */ }
         }
-        sessionInfo = {
-            headlessReady: null,
-            loggedIn: false,
-            challenge: false,
-            account: null,
-            checkedAt: 0,
-            error: '',
+        sessions = {
+            janitor: emptyPlatformSession(),
+            saucepan: emptyPlatformSession(),
         };
-        state = { ...state, status: 'idle', step: 'Saved JanitorAI login session cleared.', error: '', updatedAt: Date.now() };
+        saucepanAuthToken = '';
+        state = { ...state, status: 'idle', step: 'Saved browser login sessions cleared.', error: '', updatedAt: Date.now() };
         return getStatus();
+    }
+
+    async function ensurePlatformLoggedIn(platform, browser) {
+        const isSauce = platform === 'saucepan';
+        const siteLabel = isSauce ? 'Saucepan.ai' : 'JanitorAI';
+        const homeUrl = isSauce ? 'https://saucepan.ai/home' : 'https://janitorai.com/';
+        const checkFn = (b, opts) => (isSauce ? b.checkSaucepanLogin(opts) : b.checkLogin(opts));
+        const defaultAcct = isSauce
+            ? { username: 'Saucepan User', displayName: 'Saucepan User', initials: 'S' }
+            : { username: 'JanitorAI User', displayName: 'JanitorAI User', initials: 'J' };
+
+        await browser.navigate(homeUrl, { waitMs: 200 });
+        let loginState = await checkFn(browser);
+        if (loginState?.loggedIn) {
+            if (isSauce && loginState._token) saucepanAuthToken = String(loginState._token);
+            savePlatformSession(platform, {
+                headlessReady: true,
+                loggedIn: true,
+                challenge: false,
+                account: loginState.account || sessions[platform].account || defaultAcct,
+                checkedAt: Date.now(),
+                error: '',
+            });
+            return browser;
+        }
+
+        await browser.close();
+        activeBrowser = null;
+        if (cancelled) return null;
+
+        setStep(
+            loginState?.challenge
+                ? `${siteLabel} requires browser verification / login — please complete it in the opened Apostate window (it will hide automatically)...`
+                : `Not logged in to ${siteLabel} — please sign in via the opened Apostate window (it will hide automatically once logged in)...`,
+            20,
+            'waiting_login',
+            'session'
+        );
+
+        let visBrowser = await activeDriver.launch({ headless: false, platform });
+        activeBrowser = visBrowser;
+        await visBrowser.navigate(homeUrl);
+
+        const deadline = Date.now() + loginTimeoutMs;
+        let ok = false;
+        let visibleLogin = null;
+        while (!cancelled && Date.now() < deadline) {
+            if (typeof visBrowser.isClosed === 'function' && visBrowser.isClosed()) {
+                throw new Error('Login window was closed before signing in.');
+            }
+            const chk = await checkFn(visBrowser, { waitForHydrationMs: 0 }).catch(() => ({ loggedIn: false }));
+            if (chk?.loggedIn) {
+                ok = true;
+                visibleLogin = chk;
+                break;
+            }
+            await sleep(loginPollMs);
+        }
+        if (cancelled) return null;
+        if (!ok) throw new Error(`Timed out waiting for ${siteLabel} login (5 minutes).`);
+
+        setStep('Login detected! Saving session, hiding window, and continuing in background...', 35, 'running', 'session');
+        if (settleAfterLoginMs > 0) await sleep(settleAfterLoginMs);
+        await visBrowser.close();
+        activeBrowser = null;
+
+        const headlessBrowser = await activeDriver.launch({ headless: true, platform });
+        activeBrowser = headlessBrowser;
+        await headlessBrowser.navigate(homeUrl);
+        const recheck = await checkFn(headlessBrowser);
+        if (!recheck?.loggedIn) {
+            savePlatformSession(platform, {
+                headlessReady: false,
+                loggedIn: true,
+                challenge: Boolean(recheck?.challenge),
+                account: visibleLogin?.account || sessions[platform].account,
+                checkedAt: Date.now(),
+                error: 'Headless mode hit a browser verification challenge.',
+            });
+            throw new Error(`Session saved, but headless mode hit a verification check on ${siteLabel}. Please try again.`);
+        }
+        savePlatformSession(platform, {
+            headlessReady: true,
+            loggedIn: true,
+            challenge: false,
+            account: recheck.account || visibleLogin?.account || sessions[platform].account,
+            checkedAt: Date.now(),
+            error: '',
+        });
+        return headlessBrowser;
+    }
+
+    async function saucepanApiCall(pathname, { method = 'GET', body = undefined, token = '' } = {}) {
+        const headers = {
+            'Accept': 'application/json',
+            'Origin': 'https://saucepan.ai',
+            'Referer': 'https://saucepan.ai/',
+            'cf-edge-token-8af3': 'e3b0c44298fc1c14',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        if (body !== undefined) headers['Content-Type'] = 'application/json';
+        const res = await fetch(`https://saucepan.ai${pathname}`, {
+            method,
+            headers,
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+            signal: AbortSignal.timeout(15_000),
+        });
+        const text = await res.text();
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* ignore */ }
+        return { ok: res.ok, status: res.status, json, text };
+    }
+
+    async function tryFastSaucepanApiImport(targetUrl, sInfo) {
+        if (driver || sInfo.type !== 'companion') return null; // Keep custom/mock driver tests on driver path
+
+        // Start local capture server + public tunnel IN PARALLEL with session/token check & companion lookup (saves ~8-10s!)
+        setStep('Checking Saucepan.ai session & starting temporary tunnel in parallel...', 18, 'running', 'session');
+        const mutableMeta = {
+            name: 'Saucepan Companion',
+            creator: 'Saucepan.ai',
+            avatar_url: '',
+            saucepan_url: targetUrl,
+            description_plain: '',
+            topics: ['Saucepan.ai'],
+        };
+        const localSrv = await startLocalCaptureServer({
+            charName: '',
+            platform: 'saucepan',
+            meta: mutableMeta,
+        });
+        activeLocalServer = localSrv;
+
+        // Immediately attach error catcher so a tunnel error can NEVER cause an unhandled rejection
+        const tunnelPromise = startTunnelFn(localSrv.port).then(
+            t => { activeTunnel = t; return { ok: true, tunnel: t }; },
+            err => ({ ok: false, error: err })
+        );
+
+        let configId = '';
+        let chatId = '';
+        let token = '';
+        try {
+            // Run session token hydration + public companion metadata fetch IN PARALLEL while tunnel warms up!
+            const [tok, publicCompRes] = await Promise.all([
+                getSaucepanToken({ allowHeadlessRead: true, ignoreRunning: true }).catch(() => ''),
+                saucepanApiCall(`/api/v2/companions/${encodeURIComponent(sInfo.id)}`).catch(() => null),
+            ]);
+            token = tok;
+            if (!token || cancelled) return null;
+
+            const compRes = publicCompRes?.ok
+                ? publicCompRes
+                : await saucepanApiCall(`/api/v2/companions/${encodeURIComponent(sInfo.id)}`, { token }).catch(() => null);
+            if (!compRes?.ok || !compRes.json?.companion) {
+                if (compRes?.status === 401) saucepanAuthToken = '';
+                return null;
+            }
+            const comp = compRes.json.companion;
+            const resolvedName = String(comp.display_name || comp.name || 'Saucepan Companion').trim().slice(0, 120);
+            const resolvedCreator = comp.author_handle ? `@${String(comp.author_handle).replace(/^@/, '')}` : 'Saucepan.ai';
+            const resolvedAvatar = comp.image?.id ? `https://saucepan.ai/cdn/${encodeURIComponent(comp.image.id)}/card` : '';
+            const resolvedTags = Array.isArray(comp.tags) && comp.tags.length
+                ? comp.tags.map(t => String(t || '').replace(/_/g, ' ').trim()).filter(Boolean)
+                : ['Saucepan.ai'];
+            const shortDesc = String(comp.full_description || comp.short_description || '').trim();
+            state.charName = resolvedName;
+            state.avatarUrl = resolvedAvatar;
+            mutableMeta.name = resolvedName;
+            mutableMeta.creator = resolvedCreator;
+            mutableMeta.avatar_url = resolvedAvatar;
+            mutableMeta.description_plain = shortDesc;
+            mutableMeta.topics = resolvedTags;
+
+            // Check creator policy before using tunnel
+            const myHandle = String(sessions.saucepan?.account?.username || '').replace(/^@/, '').toLowerCase();
+            const authorHandle = String(comp.author_handle || '').replace(/^@/, '').toLowerCase();
+            const isOwnBot = Boolean(myHandle && authorHandle && myHandle === authorHandle);
+            if (comp.providers_profile && comp.providers_profile !== 'custom_and_vetted' && !comp.open_definition && !isOwnBot) {
+                throw new Error(`Cannot auto-import "${resolvedName}" — the creator disabled custom providers on Saucepan.ai (Vetted Models Only).`);
+            }
+
+            setStep('Waiting for temporary tunnel to finish connecting...', 42, 'running', 'local_proxy');
+            const tunnelRes = await tunnelPromise;
+            if (!tunnelRes?.ok) {
+                throw tunnelRes?.error || new Error('Failed to start temporary tunnel.');
+            }
+            const tunnel = tunnelRes.tunnel;
+            if (cancelled) return getStatus();
+
+            setStep(`Creating temporary provider (${tunnel.provider || 'tunnel'}) & new chat in parallel...`, 60, 'running', 'proxy_cfg');
+            // Create temporary custom provider AND brand-new chat IN PARALLEL (~250ms total!)
+            const [cfgRes, chatRes] = await Promise.all([
+                saucepanApiCall('/api/v1/openai_provider/config', {
+                    method: 'POST',
+                    token,
+                    body: {
+                        api_key: localSrv.apiKey,
+                        config_name: TEMP_PROXY_NAME,
+                        context_length: 32768,
+                        is_visible: true,
+                        model_id: localSrv.modelName,
+                        provider: 'custom',
+                        provider_url: tunnel.publicProxyUrl || tunnel.proxyUrl,
+                        provider_prompt: null,
+                        provider_post_history_prompt: null,
+                        temperature: 0.7,
+                        use_chat_temperature_override: false,
+                        use_provider_url_verbatim: true,
+                    },
+                }),
+                saucepanApiCall('/api/v1/core/create-chat', {
+                    method: 'POST',
+                    token,
+                    body: {
+                        chat_name: 'ezimport',
+                        companion_id: sInfo.id,
+                        metadata: {},
+                    },
+                }),
+            ]);
+            if (cfgRes.json?.config_id) configId = String(cfgRes.json.config_id);
+            if (chatRes.json?.chat_id) chatId = String(chatRes.json.chat_id);
+            if (!cfgRes.ok || !configId || !chatRes.ok || !chatId) {
+                if (cfgRes.status === 401 || chatRes.status === 401) saucepanAuthToken = '';
+                return null; // Fallback to browser automation
+            }
+            if (cancelled) return getStatus();
+
+            setStep(`Capturing "${resolvedName}" (description, system prompt & greeting)...`, 82, 'running', 'capture');
+            const genPromise = saucepanApiCall('/api/v2/chat/generate', {
+                method: 'POST',
+                token,
+                body: {
+                    chat_id: chatId,
+                    content: 'hi',
+                    generation_config: {
+                        openaiprovider: { config_id: configId },
+                    },
+                },
+            }).catch(() => null);
+
+            const captured = await localSrv.waitForCapture(18_000);
+            void genPromise;
+
+            setStep('Captured! Stopping tunnel & cleaning up temp provider and chat...', 95, 'running', 'cleanup');
+            if (activeTunnel) {
+                const t = activeTunnel;
+                activeTunnel = null;
+                await t.stop?.().catch(() => {});
+            }
+            await Promise.all([
+                configId ? saucepanApiCall('/api/v1/openai_provider/config', { method: 'DELETE', token, body: { config_id: configId } }).catch(() => {}) : null,
+                chatId ? saucepanApiCall('/api/v1/chat', { method: 'DELETE', token, body: { chat_id: chatId } }).catch(() => {}) : null,
+            ]);
+            configId = '';
+            chatId = '';
+
+            setStep(`Done! Fast-imported "${captured.charName}" from Saucepan.ai and cleaned up automatically.`, 100, 'done', 'done');
+            state = {
+                ...state,
+                charName: captured.charName,
+                capturedCard: captured.card,
+                capturedStats: {
+                    charName: captured.charName,
+                    personaChars: (captured.persona || '').length,
+                    personalityChars: (captured.personality || '').length,
+                    scenarioChars: (captured.scenario || '').length,
+                    examplesChars: (captured.examples || '').length,
+                    greetingChars: (captured.greeting || '').length,
+                    systemPromptChars: (captured.extraSys || '').length,
+                    postHistoryChars: (captured.postHistory || '').length,
+                    creatorNotesChars: (captured.card?.data?.creator_notes || '').length,
+                    detectedUserName: captured.detectedUserName || '',
+                },
+                updatedAt: Date.now(),
+            };
+            return getStatus();
+        } catch (err) {
+            if (/vetted models only|rate-limited|429 too many requests/i.test(err?.message || '')) throw err;
+            return null;
+        } finally {
+            await tunnelPromise.then(r => r?.tunnel?.stop?.()).catch(() => {});
+            if (token && configId) {
+                await saucepanApiCall('/api/v1/openai_provider/config', { method: 'DELETE', token, body: { config_id: configId } }).catch(() => {});
+            }
+            if (token && chatId) {
+                await saucepanApiCall('/api/v1/chat', { method: 'DELETE', token, body: { chat_id: chatId } }).catch(() => {});
+            }
+            await cleanup();
+        }
+    }
+
+    async function runSaucepanImport(targetUrl, sInfo) {
+        // Try instant Open-Definition or Direct REST API path (~0.4s – 6s) first; seamlessly fall back to browser UI if needed
+        try {
+            const fastRes = await tryFastSaucepanApiImport(targetUrl, sInfo);
+            if (fastRes) return fastRes;
+        } catch (err) {
+            if (!cancelled) {
+                const cleanErr = summarizePlaywrightError(err?.message || String(err));
+                setStep(`Error: ${cleanErr}`, state.progress, 'error');
+                state.error = cleanErr;
+            }
+            return getStatus();
+        }
+        if (cancelled) return getStatus();
+
+        let providerConfigured = false;
+        let tunnelPromise = null;
+
+        try {
+            // Start local capture server + cloudflared tunnel IMMEDIATELY in parallel with browser boot (saves ~10s!)
+            const mutableMeta = {
+                name: 'Saucepan Companion',
+                creator: 'Saucepan.ai',
+                avatar_url: '',
+                saucepan_url: targetUrl,
+                description_plain: '',
+                alternate_greetings: [],
+                topics: ['Saucepan.ai'],
+            };
+            const localSrv = await startLocalCaptureServer({
+                charName: '',
+                platform: 'saucepan',
+                meta: mutableMeta,
+            });
+            activeLocalServer = localSrv;
+            // Attach rejection capture immediately so a fast cloudflared failure (e.g. HTTP 429) can NEVER cause an unhandledRejection crash!
+            tunnelPromise = startTunnelFn(localSrv.port).then(
+                t => { activeTunnel = t; return { ok: true, tunnel: t }; },
+                err => ({ ok: false, error: err })
+            );
+
+            // Launch browser in parallel with cloudflared startup & DNS warmup
+            let browser = await activeDriver.launch({ headless: true, platform: 'saucepan' });
+            activeBrowser = browser;
+            browser = await ensurePlatformLoggedIn('saucepan', browser);
+            if (!browser || cancelled) return getStatus();
+
+            setStep('Waiting for temporary cloudflared tunnel...', 45, 'running', 'local_proxy');
+            const tunnelRes = await tunnelPromise;
+            if (!tunnelRes?.ok) {
+                throw tunnelRes?.error || new Error('Failed to start cloudflared tunnel.');
+            }
+            const tunnel = tunnelRes.tunnel;
+            if (cancelled) return getStatus();
+
+            setStep('Adding temporary custom provider (ezimport-temp) on Saucepan.ai...', 55, 'running', 'proxy_cfg');
+            await browser.addSaucepanProvider({
+                providerName: TEMP_PROXY_NAME,
+                proxyUrl: tunnel.publicProxyUrl || tunnel.proxyUrl,
+                apiKey: localSrv.apiKey,
+                modelName: localSrv.modelName,
+            });
+            providerConfigured = true;
+            if (cancelled) return getStatus();
+
+            // Visit companion ONCE: scrape description/avatar/tags AND immediately start a brand-new chat on the same page!
+            let compInfo = { name: '', creator: '', avatarUrl: '', tags: [], descriptionPlain: '', startingMessages: [] };
+            if (sInfo.type === 'companion') {
+                setStep('Opening companion & reading details...', 64, 'running', 'read');
+                await browser.navigate(targetUrl, { waitMs: 200 });
+                compInfo = await browser.readSaucepanCompanionPage({ includeScenarios: false });
+            } else {
+                setStep('Opening Saucepan.ai chat page...', 64, 'running', 'read');
+                await browser.navigate(targetUrl, { waitMs: 200 });
+            }
+
+            const resolvedName = compInfo?.name || 'Saucepan Companion';
+            const resolvedAvatar = compInfo?.avatarUrl || '';
+            state.charName = resolvedName;
+            state.avatarUrl = resolvedAvatar;
+            mutableMeta.name = resolvedName;
+            mutableMeta.creator = compInfo?.creator || 'Saucepan.ai';
+            mutableMeta.avatar_url = resolvedAvatar;
+            mutableMeta.description_plain = compInfo?.descriptionPlain || '';
+            mutableMeta.topics = compInfo?.tags?.length ? compInfo.tags : ['Saucepan.ai'];
+
+            setStep(`Starting brand-new chat with "${resolvedName}"...`, 72, 'running', 'chat');
+            await browser.startNewSaucepanChat({ fromExistingChat: sInfo.type === 'chat' });
+            if (cancelled) return getStatus();
+
+            setStep('Selecting temporary custom provider (ezimport-temp) in chat box...', 80, 'running', 'reload');
+            await browser.selectSaucepanModel(TEMP_PROXY_NAME);
+            if (cancelled) return getStatus();
+
+            setStep('Sending message to capture full description, system prompt & greeting...', 86, 'running', 'capture');
+            await browser.sendSaucepanMessage('hi', localSrv.proxyUrl);
+            let captured = null;
+            try {
+                captured = await localSrv.waitForCapture(15_000);
+            } catch {
+                if (!cancelled && typeof browser.retrySendSaucepanIfNeeded === 'function') {
+                    setStep('Retrying message to trigger Saucepan.ai capture...', 89, 'running', 'capture');
+                    await browser.retrySendSaucepanIfNeeded('hello');
+                }
+                captured = await localSrv.waitForCapture(22_000);
+            }
+
+            setStep('Captured! Stopping cloudflared & deleting temporary provider (ezimport-temp)...', 94, 'running', 'cleanup');
+            if (activeTunnel) {
+                const t = activeTunnel;
+                activeTunnel = null;
+                await t.stop?.().catch(() => {});
+            }
+            await browser.deleteSaucepanProvider(TEMP_PROXY_NAME).catch(() => {});
+            providerConfigured = false;
+
+            setStep(`Done! Imported "${captured.charName}" from Saucepan.ai and cleaned up provider & tunnel.`, 100, 'done', 'done');
+            state = {
+                ...state,
+                charName: captured.charName,
+                capturedCard: captured.card,
+                capturedStats: {
+                    charName: captured.charName,
+                    personaChars: (captured.persona || '').length,
+                    personalityChars: (captured.personality || '').length,
+                    scenarioChars: (captured.scenario || '').length,
+                    examplesChars: (captured.examples || '').length,
+                    greetingChars: (captured.greeting || '').length,
+                    systemPromptChars: (captured.extraSys || '').length,
+                    postHistoryChars: (captured.postHistory || '').length,
+                    creatorNotesChars: (captured.card?.data?.creator_notes || '').length,
+                    detectedUserName: captured.detectedUserName || '',
+                },
+                updatedAt: Date.now(),
+            };
+            return getStatus();
+        } catch (err) {
+            if (tunnelPromise) {
+                await tunnelPromise.then(r => r?.tunnel?.stop?.()).catch(() => {});
+            }
+            if (providerConfigured && activeBrowser) {
+                await activeBrowser.deleteSaucepanProvider(TEMP_PROXY_NAME).catch(() => {});
+            }
+            if (!cancelled) {
+                const cleanErr = summarizePlaywrightError(err?.message || String(err));
+                setStep(`Error: ${cleanErr}`, state.progress, 'error');
+                state.error = cleanErr;
+            }
+            return getStatus();
+        } finally {
+            await cleanup();
+        }
     }
 
     async function startImport({ url, jannyMeta = null } = {}) {
         const cleanUrl = String(url || '').trim();
-        const uInfo = parseJanitorUrl(cleanUrl);
-        if (!uInfo) {
-            throw new Error('Invalid JanitorAI character URL.');
+        const sInfo = parseSaucepanUrl(cleanUrl);
+        const uInfo = sInfo ? null : parseJanitorUrl(cleanUrl);
+        if (!sInfo && !uInfo) {
+            throw new Error('Invalid JanitorAI or Saucepan.ai URL.');
         }
-        const targetUrl = cleanUrl.startsWith('http')
-            ? cleanUrl.replace('jannyai.com', 'janitorai.com')
-            : `https://janitorai.com/characters/${uInfo.uuid}`;
+
+        const platform = sInfo ? 'saucepan' : 'janitor';
+        const targetUrl = sInfo
+            ? (cleanUrl.startsWith('http') ? cleanUrl : `https://saucepan.ai/companion/${sInfo.id}`)
+            : (cleanUrl.startsWith('http')
+                ? cleanUrl.replace('jannyai.com', 'janitorai.com')
+                : `https://janitorai.com/characters/${uInfo.uuid}`);
+
+        if (state.status === 'running' || state.status === 'waiting_login') {
+            throw new Error('Another import or login is already in progress. Wait for it to finish or click Cancel first.');
+        }
 
         cancelled = false;
         const startTime = Date.now();
+        const siteLabel = platform === 'saucepan' ? 'Saucepan.ai' : 'JanitorAI';
         // Set running state synchronously BEFORE awaiting cleanup() so POST /browser-import/start returns status='running' immediately for realtime UI polling!
         state = {
             status: 'running',
-            step: 'Checking JanitorAI login session in background (Apostate headless)...',
+            platform,
+            step: `Checking ${siteLabel} login session in background (Apostate headless)...`,
             stepKey: 'session',
             progress: 10,
             startedAt: startTime,
-            logs: [{ ts: startTime, pct: 10, text: 'Checking JanitorAI login session in background (Apostate headless)...' }],
+            logs: [{ ts: startTime, pct: 10, text: `Checking ${siteLabel} login session in background (Apostate headless)...` }],
             url: targetUrl,
             charName: jannyMeta?.name || '',
             avatarUrl: jannyMeta?.avatar_url || '',
@@ -1030,95 +2259,39 @@ export function createBrowserAutoImporter({
         };
         await cleanup();
 
+        if (platform === 'saucepan') {
+            return await runSaucepanImport(targetUrl, sInfo);
+        }
+
         let proxyConfigured = false;
         let prevProxyInfo = null;
 
         try {
-            let browser = await activeDriver.launch({ headless: true });
+            // Start local capture server IN PARALLEL with browser launch (saves time on JanitorAI too!)
+            const janitorMeta = {
+                name: jannyMeta?.name || 'JanitorAI Character',
+                creator: jannyMeta?.creator || 'JanitorAI',
+                avatar_url: jannyMeta?.avatar_url || '',
+                janitor_url: targetUrl,
+                description_plain: jannyMeta?.description_plain || '',
+                topics: jannyMeta?.topics || ['JanitorAI'],
+            };
+            const [localSrv, initialBrowser] = await Promise.all([
+                startLocalCaptureServer({
+                    charName: janitorMeta.name,
+                    platform: 'janitor',
+                    meta: janitorMeta,
+                }),
+                activeDriver.launch({ headless: true }),
+            ]);
+            activeLocalServer = localSrv;
+            let browser = initialBrowser;
             activeBrowser = browser;
-            // Always check login session on https://janitorai.com/ first (fastest & most reliable auth check)
-            await browser.navigate('https://janitorai.com/');
-
-            let loginState = await browser.checkLogin();
-            if (loginState?.loggedIn) {
-                saveSession({
-                    headlessReady: true,
-                    loggedIn: true,
-                    challenge: false,
-                    account: loginState.account || sessionInfo.account || { username: 'JanitorAI User', displayName: 'JanitorAI User', initials: 'J' },
-                    checkedAt: Date.now(),
-                    error: '',
-                });
-            }
-            if (!loginState?.loggedIn) {
-                await browser.close();
-                activeBrowser = null;
-                if (cancelled) return getStatus();
-
-                setStep(
-                    loginState?.challenge
-                        ? 'JanitorAI requires browser verification / login — please complete it in the opened Apostate window (it will hide automatically)...'
-                        : 'Not logged in or session expired — please sign in via the opened Apostate window (it will hide automatically once logged in)...',
-                    20,
-                    'waiting_login'
-                );
-
-                browser = await activeDriver.launch({ headless: false });
-                activeBrowser = browser;
-                await browser.navigate('https://janitorai.com/');
-
-                const deadline = Date.now() + loginTimeoutMs;
-                let ok = false;
-                let visibleLogin = null;
-                while (!cancelled && Date.now() < deadline) {
-                    if (typeof browser.isClosed === 'function' && browser.isClosed()) {
-                        throw new Error('Login window was closed before signing in.');
-                    }
-                    const chk = await browser.checkLogin({ waitForHydrationMs: 0 }).catch(() => ({ loggedIn: false }));
-                    if (chk?.loggedIn) {
-                        ok = true;
-                        visibleLogin = chk;
-                        break;
-                    }
-                    await sleep(loginPollMs);
-                }
-                if (cancelled) return getStatus();
-                if (!ok) throw new Error('Timed out waiting for JanitorAI login (5 minutes).');
-
-                setStep('Login detected! Saving session, hiding window, and continuing in background...', 35, 'running');
-                if (settleAfterLoginMs > 0) await sleep(settleAfterLoginMs);
-                await browser.close();
-                activeBrowser = null;
-
-                browser = await activeDriver.launch({ headless: true });
-                activeBrowser = browser;
-                await browser.navigate('https://janitorai.com/');
-                const recheck = await browser.checkLogin();
-                if (!recheck?.loggedIn) {
-                    saveSession({
-                        headlessReady: false,
-                        loggedIn: true,
-                        challenge: Boolean(recheck?.challenge),
-                        account: visibleLogin?.account || sessionInfo.account,
-                        checkedAt: Date.now(),
-                        error: 'Headless mode hit a browser verification challenge.',
-                    });
-                    throw new Error('Session saved, but headless mode hit a browser verification check. Please try again or use the Proxy (cloudflared) tab.');
-                }
-                saveSession({
-                    headlessReady: true,
-                    loggedIn: true,
-                    challenge: false,
-                    account: recheck.account || visibleLogin?.account || sessionInfo.account,
-                    checkedAt: Date.now(),
-                    error: '',
-                });
-            }
-
-            if (cancelled) return getStatus();
+            browser = await ensurePlatformLoggedIn('janitor', browser);
+            if (!browser || cancelled) return getStatus();
 
             setStep('Session active! Opening character page...', 40, 'running', 'read');
-            await browser.navigate(targetUrl);
+            await browser.navigate(targetUrl, { waitMs: 250 });
 
             setStep('Reading character details from JanitorAI...', 45, 'running', 'read');
             const charInfo = await browser.readCharPage();
@@ -1129,26 +2302,15 @@ export function createBrowserAutoImporter({
             const resolvedAvatar = charInfo?.avatarUrl || jannyMeta?.avatar_url || '';
             state.charName = resolvedName;
             state.avatarUrl = resolvedAvatar;
+            janitorMeta.name = resolvedName;
+            janitorMeta.creator = charInfo?.creator || jannyMeta?.creator || 'JanitorAI';
+            janitorMeta.avatar_url = resolvedAvatar;
 
-            setStep('Starting local capture proxy (127.0.0.1)...', 52, 'running', 'local_proxy');
-            const localSrv = await startLocalCaptureServer({
-                charName: resolvedName,
-                meta: {
-                    name: resolvedName,
-                    creator: charInfo?.creator || jannyMeta?.creator || 'JanitorAI',
-                    avatar_url: resolvedAvatar,
-                    janitor_url: targetUrl,
-                    description_plain: jannyMeta?.description_plain || '',
-                    topics: jannyMeta?.topics || ['JanitorAI'],
-                },
-            });
-            activeLocalServer = localSrv;
-
-            setStep(`Starting new chat with "${resolvedName}"...`, 60, 'running', 'chat');
+            setStep(`Starting new chat with "${resolvedName}"...`, 58, 'running', 'chat');
             await browser.startNewChat();
             if (cancelled) return getStatus();
 
-            setStep('Adding temporary localhost proxy (ezimport-temp) and saving...', 70, 'running', 'proxy_cfg');
+            setStep('Adding temporary localhost proxy (127.0.0.1) and saving...', 68, 'running', 'proxy_cfg');
             prevProxyInfo = await browser.configureTempProxy({
                 proxyName: TEMP_PROXY_NAME,
                 proxyUrl: localSrv.proxyUrl,
@@ -1157,25 +2319,48 @@ export function createBrowserAutoImporter({
             });
             proxyConfigured = true;
 
-            setStep('Reloading chat page to apply proxy settings...', 78, 'running', 'reload');
+            setStep('Reloading chat page to apply proxy settings...', 76, 'running', 'reload');
             await browser.reload();
             if (cancelled) return getStatus();
 
-            setStep('Sending message to capture full character definition...', 85, 'running', 'capture');
+            setStep('Sending message to capture full character definition (localhost)...', 84, 'running', 'capture');
             await browser.sendChatMessage('hi');
             let captured = null;
             try {
-                captured = await localSrv.waitForCapture(12_000);
+                captured = await localSrv.waitForCapture(11_000);
             } catch {
-                // Retry once if chat composer hadn't finished binding on first click
+                // Retry once on localhost if composer hadn't finished binding
                 if (!cancelled && typeof browser.retrySendIfNeeded === 'function') {
-                    setStep('Retrying chat message to trigger local proxy capture...', 87, 'running', 'capture');
+                    setStep('Retrying chat message on localhost...', 86, 'running', 'capture');
                     await browser.retrySendIfNeeded('hello');
                 }
-                captured = await localSrv.waitForCapture(25_000);
+                try {
+                    captured = await localSrv.waitForCapture(10_000);
+                } catch (localErr) {
+                    // Automatic fallback for JanitorAI: if localhost 127.0.0.1 failed, switch ezimport-temp to a temporary HTTPS tunnel (cloudflared -> localhost.run)!
+                    if (cancelled || driver) throw localErr;
+                    setStep('Localhost capture failed — automatically falling back to temporary HTTPS tunnel...', 88, 'running', 'local_proxy');
+                    const fallbackTunnel = await startTunnelFn(localSrv.port);
+                    activeTunnel = fallbackTunnel;
+                    if (cancelled) return getStatus();
+                    await browser.configureTempProxy({
+                        proxyName: TEMP_PROXY_NAME,
+                        proxyUrl: fallbackTunnel.publicProxyUrl || fallbackTunnel.proxyUrl,
+                        apiKey: localSrv.apiKey,
+                        modelName: localSrv.modelName,
+                    });
+                    await browser.reload();
+                    await browser.sendChatMessage('hi');
+                    captured = await localSrv.waitForCapture(20_000);
+                }
             }
 
-            setStep('Character captured! Deleting temporary proxy (ezimport-temp)...', 93, 'running', 'cleanup');
+            setStep('Character captured! Deleting temporary proxy (ezimport-temp)...', 94, 'running', 'cleanup');
+            if (activeTunnel) {
+                const t = activeTunnel;
+                activeTunnel = null;
+                await t.stop?.().catch(() => {});
+            }
             await browser.deleteTempProxy({
                 proxyName: TEMP_PROXY_NAME,
                 previousProvider: prevProxyInfo?.previousProvider || '',
@@ -1190,11 +2375,12 @@ export function createBrowserAutoImporter({
                 capturedCard: captured.card,
                 capturedStats: {
                     charName: captured.charName,
-                    personaChars: captured.persona.length,
-                    scenarioChars: captured.scenario.length,
-                    examplesChars: captured.examples.length,
-                    greetingChars: captured.greeting.length,
-                    detectedUserName: captured.detectedUserName,
+                    personaChars: (captured.persona || '').length,
+                    scenarioChars: (captured.scenario || '').length,
+                    examplesChars: (captured.examples || '').length,
+                    greetingChars: (captured.greeting || '').length,
+                    systemPromptChars: (captured.extraSys || '').length,
+                    detectedUserName: captured.detectedUserName || '',
                 },
                 updatedAt: Date.now(),
             };
@@ -1208,7 +2394,7 @@ export function createBrowserAutoImporter({
                 }).catch(() => {});
             }
             if (!cancelled) {
-                const cleanErr = stripAnsi(err?.message || String(err));
+                const cleanErr = summarizePlaywrightError(err?.message || String(err));
                 setStep(`Error: ${cleanErr}`, state.progress, 'error');
                 state.error = cleanErr;
             }
@@ -1223,5 +2409,81 @@ export function createBrowserAutoImporter({
         return getStatus();
     }
 
-    return { startImport, cancel, getStatus, checkSession, openLoginWindow, clearSession, ackImport };
+    async function getSaucepanToken({ allowHeadlessRead = true, ignoreRunning = false } = {}) {
+        if (saucepanAuthToken) return saucepanAuthToken;
+        if (!allowHeadlessRead) return '';
+        if (!sessions.saucepan?.loggedIn) return '';
+        if (checkingSession || state.status === 'waiting_login') return '';
+        if (!ignoreRunning && state.status === 'running') return '';
+        try {
+            await checkSession({ platform: 'saucepan', force: ignoreRunning });
+        } catch { /* ignore */ }
+        return saucepanAuthToken;
+    }
+
+    async function inspectSaucepanCompanion(urlOrId) {
+        if (checkingSession || state.status === 'running' || state.status === 'waiting_login') return null;
+        if (!sessions.saucepan?.loggedIn) return null;
+        const key = String(urlOrId || '').trim().toLowerCase();
+        if (!key) return null;
+        if (previewCache.has(key)) return previewCache.get(key);
+
+        const targetUrl = key.startsWith('http')
+            ? String(urlOrId).trim()
+            : `https://saucepan.ai/companion/${key}`;
+
+        // Serialize preview navigations onto a single warm headless browser (45s idle timeout) for ~1.5s loads!
+        const run = async () => {
+            if (previewCache.has(key)) return previewCache.get(key);
+            if (checkingSession || state.status === 'running' || state.status === 'waiting_login') return null;
+            try {
+                if (!previewBrowser || (typeof previewBrowser.isClosed === 'function' && previewBrowser.isClosed())) {
+                    previewBrowser = await activeDriver.launch({ headless: true, platform: 'saucepan' });
+                }
+                bumpPreviewIdleTimer();
+                await previewBrowser.navigate(targetUrl, { waitMs: 250 });
+                const info = await previewBrowser.readSaucepanCompanionPage();
+                if (info?._token) saucepanAuthToken = String(info._token);
+                const userName = sessions.saucepan?.account?.displayName || '';
+                const cleanInfo = {
+                    name: info?.name || '',
+                    avatarUrl: info?.avatarUrl || '',
+                    creator: info?.creator || '',
+                    tags: Array.isArray(info?.tags) ? info.tags : [],
+                    descriptionPlain: info?.descriptionPlain || '',
+                    startingMessages: Array.isArray(info?.startingMessages) ? [...info.startingMessages] : [],
+                };
+                if (userName && userName.length >= 2 && userName !== 'Saucepan User' && cleanInfo.startingMessages.length) {
+                    const re = new RegExp(`(?<![A-Za-z0-9_])${userName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_])`, 'gi');
+                    cleanInfo.startingMessages = cleanInfo.startingMessages.map(m => m.replace(re, '{{user}}'));
+                }
+                if (previewCache.size >= 80) {
+                    const oldest = previewCache.keys().next().value;
+                    if (oldest) previewCache.delete(oldest);
+                }
+                previewCache.set(key, cleanInfo);
+                bumpPreviewIdleTimer();
+                return cleanInfo;
+            } catch {
+                await closePreviewBrowser();
+                return null;
+            }
+        };
+
+        const p = previewQueue.then(run, run);
+        previewQueue = p.catch(() => {});
+        return await p;
+    }
+
+    return {
+        startImport,
+        cancel,
+        getStatus,
+        checkSession,
+        openLoginWindow,
+        clearSession,
+        ackImport,
+        getSaucepanToken,
+        inspectSaucepanCompanion,
+    };
 }

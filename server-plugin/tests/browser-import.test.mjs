@@ -23,6 +23,10 @@ test('buildApostateLaunchOptions sets deterministic fingerprint, platform, geoip
     assert.ok(['windows', 'macos', 'linux'].includes(opts.fingerprintPlatform));
     assert.ok(opts.args.includes('--disable-web-security'));
     assert.ok(opts.args.some(a => a.includes('BlockInsecurePrivateNetworkRequests')));
+
+    // Saucepan mode must NOT disable web security (avoids breaking origin/security checks)
+    const sauceOpts = buildApostateLaunchOptions({ headless: true, disableWebSecurity: false });
+    assert.equal(sauceOpts.args.includes('--disable-web-security'), false);
 });
 
 test('startLocalCaptureServer handles Private Network CORS, Test Model ping, and full capture without cloudflared', async () => {
@@ -315,4 +319,94 @@ test('openLoginWindow resets state immediately when user closes window or launch
     assert.equal(loginRes.verified, true);
     assert.deepEqual(modes, [false, true], 'Must launch visible login (false) then auto-recheck in headless (true)');
     assert.equal(impRecheck.getStatus().session.account.username, 'vphk8');
+});
+
+test('BrowserAutoImporter imports Saucepan.ai companion via cloudflared tunnel, selects custom provider, and cleans up provider & tunnel', async () => {
+    const actions = [];
+    let tunnelStopped = false;
+
+    const fakeTunnelFactory = async (localPort) => {
+        actions.push(['startTunnel', localPort]);
+        return {
+            tunnelUrl: 'https://sauce-test-123.trycloudflare.com',
+            proxyUrl: `http://127.0.0.1:${localPort}/v1/chat/completions`, // test calls local server directly
+            publicProxyUrl: 'https://sauce-test-123.trycloudflare.com/v1/chat/completions',
+            async stop() {
+                tunnelStopped = true;
+                actions.push(['stopTunnel']);
+            },
+        };
+    };
+
+    const fakeDriver = {
+        async launch({ headless }) {
+            actions.push(['launch', headless]);
+            return {
+                async navigate(url) { actions.push(['navigate', url]); },
+                async checkSaucepanLogin() {
+                    return { loggedIn: true, challenge: false, account: { username: 'redsus', displayName: 'redsus', initials: 'R' } };
+                },
+                async readSaucepanCompanionPage() {
+                    return {
+                        name: 'Aria the Barista',
+                        creator: '@Barrett_',
+                        avatarUrl: 'https://saucepan.ai/cdn/test/highres',
+                        tags: ['Fantasy', 'Slice of Life'],
+                    };
+                },
+                async addSaucepanProvider({ providerName, proxyUrl, apiKey, modelName }) {
+                    actions.push(['addSaucepanProvider', providerName, proxyUrl, modelName]);
+                    this._cfg = { apiKey, modelName };
+                },
+                async startNewSaucepanChat() {
+                    actions.push(['startNewSaucepanChat']);
+                    return 'https://saucepan.ai/chat/11111111-2222-3333-4444-555555555555/chat';
+                },
+                async selectSaucepanModel(providerName) {
+                    actions.push(['selectSaucepanModel', providerName]);
+                },
+                async sendSaucepanMessage(text, localProxyUrl) {
+                    actions.push(['sendSaucepanMessage', text]);
+                    await fetch(localProxyUrl, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': `Bearer ${this._cfg.apiKey}`,
+                        },
+                        body: JSON.stringify({
+                            model: this._cfg.modelName,
+                            messages: [
+                                { role: 'system', content: 'Aria is a kind alchemist barista in a cozy corner cafe.\n<scenario>Rainy night.</scenario>' },
+                                { role: 'assistant', content: '*Aria waves warmly.* "Welcome back!"' },
+                                { role: 'user', content: text },
+                            ],
+                        }),
+                    });
+                },
+                async deleteSaucepanProvider(providerName) {
+                    actions.push(['deleteSaucepanProvider', providerName]);
+                },
+                async close() { actions.push(['close']); },
+            };
+        },
+    };
+
+    const importer = createBrowserAutoImporter({
+        driver: fakeDriver,
+        tunnelFactory: fakeTunnelFactory,
+        settleAfterLoginMs: 0,
+    });
+
+    const res = await importer.startImport({
+        url: 'https://saucepan.ai/companion/60bc2b51-6fa1-46c3-b584-02146055f544',
+    });
+
+    assert.equal(res.status, 'done');
+    assert.equal(res.platform, 'saucepan');
+    assert.equal(res.capturedCard.data.name, 'Aria the Barista');
+    assert.equal(tunnelStopped, true, 'cloudflared tunnel must auto-stop after Saucepan capture');
+    assert.ok(actions.some(a => a[0] === 'addSaucepanProvider' && a[1] === 'ezimport-temp' && a[2].includes('trycloudflare.com')));
+    assert.ok(actions.some(a => a[0] === 'startNewSaucepanChat'));
+    assert.ok(actions.some(a => a[0] === 'selectSaucepanModel' && a[1] === 'ezimport-temp'));
+    assert.ok(actions.some(a => a[0] === 'deleteSaucepanProvider' && a[1] === 'ezimport-temp'));
 });

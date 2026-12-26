@@ -63,6 +63,15 @@ export function parseChubUrl(raw) {
     return null;
 }
 
+export function parseSaucepanUrl(raw) {
+    const s = String(raw || '').trim();
+    const comp = s.match(/saucepan\.ai\/companion\/([a-z0-9-]{8,})/i);
+    if (comp) return { type: 'companion', id: comp[1].toLowerCase() };
+    const chat = s.match(/saucepan\.ai\/chat\/([a-z0-9-]{8,})(?:\/chat)?(?:[/?#]|$)/i);
+    if (chat) return { type: 'chat', id: chat[1].toLowerCase() };
+    return null;
+}
+
 function escapeRegExpLit(s) {
     return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -285,6 +294,244 @@ export function parseJanitorCapturePayload(body, fallbackName = '', meta = null)
         examples,
         greeting,
         extraSys,
+        postHistory: '',
+        card,
+    };
+}
+
+export function parseSaucepanCapturePayload(body, fallbackName = '', meta = null) {
+    const msgs = Array.isArray(body?.messages) ? body.messages : [];
+    const firstNonSysIdx = msgs.findIndex(m => m && m.role !== 'system');
+    const leadingSysMsgs = (firstNonSysIdx === -1 ? msgs : msgs.slice(0, firstNonSysIdx))
+        .filter(m => m && m.role === 'system' && typeof m.content === 'string' && m.content.trim())
+        .map(m => m.content.trim());
+    const trailingSysMsgs = (firstNonSysIdx === -1 ? [] : msgs.slice(firstNonSysIdx))
+        .filter(m => m && m.role === 'system' && typeof m.content === 'string' && m.content.trim())
+        .map(m => m.content.trim());
+
+    const sysRaw = leadingSysMsgs.join('\n\n').trim();
+    const trailingRaw = trailingSysMsgs.join('\n\n').trim();
+    const assistantMsg = msgs.find(m => m && m.role === 'assistant' && typeof m.content === 'string' && m.content.trim());
+    const assistantRaw = assistantMsg ? assistantMsg.content.trim() : '';
+
+    if (sysRaw.length <= 60 && trailingRaw.length <= 60 && !assistantRaw) {
+        return { isPing: true };
+    }
+
+    const metaName = sanitizeCharName(meta?.name, '');
+    const fbName = sanitizeCharName(fallbackName, '');
+    let charName = (metaName && metaName !== 'Saucepan Companion') ? metaName : fbName;
+
+    let persona = '';
+    let personality = '';
+    let scenario = '';
+    let examples = '';
+    let userPersonaRaw = '';
+    let explicitSysPrompt = '';
+
+    const extractTag = (src, regex) => {
+        const m = src.match(regex);
+        if (!m) return { matched: null, rest: src };
+        return { matched: m, rest: src.replace(m[0], '') };
+    };
+
+    // Process leading system messages carefully so both character definition AND system prompt are preserved
+    const cleanedLeadingBlocks = [];
+    for (const block of leadingSysMsgs) {
+        let rem = block;
+
+        const p1 = extractTag(rem, /<([^<>]{1,100}?)'s\s+Persona>([\s\S]*?)<\/\1's\s+Persona>/i);
+        if (p1.matched) {
+            const tagName = sanitizeCharName(p1.matched[1], '');
+            if (tagName && !charName) charName = tagName;
+            persona = [persona, p1.matched[2].trim()].filter(Boolean).join('\n\n');
+            rem = p1.rest;
+        }
+
+        for (const re of [
+            /<character_description>([\s\S]*?)<\/character_description>/i,
+            /<bot_description>([\s\S]*?)<\/bot_description>/i,
+            /<character_persona>([\s\S]*?)<\/character_persona>/i,
+            /<companion_description>([\s\S]*?)<\/companion_description>/i,
+            /<persona>([\s\S]*?)<\/persona>/i,
+        ]) {
+            const m = extractTag(rem, re);
+            if (m.matched) {
+                persona = [persona, m.matched[1].trim()].filter(Boolean).join('\n\n');
+                rem = m.rest;
+            }
+        }
+
+        const persM = extractTag(rem, /<personality>([\s\S]*?)<\/personality>/i);
+        if (persM.matched) {
+            personality = [personality, persM.matched[1].trim()].filter(Boolean).join('\n\n');
+            rem = persM.rest;
+        }
+
+        const scenM = extractTag(rem, /<scenario>([\s\S]*?)<\/scenario>/i);
+        if (scenM.matched) {
+            scenario = [scenario, scenM.matched[1].trim()].filter(Boolean).join('\n\n');
+            rem = scenM.rest;
+        }
+
+        for (const re of [
+            /<example_dialogs>([\s\S]*?)<\/example_dialogs>/i,
+            /<example_messages>([\s\S]*?)<\/example_messages>/i,
+            /<examples>([\s\S]*?)<\/examples>/i,
+        ]) {
+            const exM = extractTag(rem, re);
+            if (exM.matched) {
+                examples = [examples, exM.matched[1].trim()].filter(Boolean).join('\n\n');
+                rem = exM.rest;
+            }
+        }
+
+        for (const re of [
+            /<user_persona>([\s\S]*?)<\/user_persona>/i,
+            /<UserPersona>([\s\S]*?)<\/UserPersona>/i,
+            /<user>([\s\S]*?)<\/user>/i,
+        ]) {
+            const uM = extractTag(rem, re);
+            if (uM.matched) {
+                userPersonaRaw = [userPersonaRaw, uM.matched[1].trim()].filter(Boolean).join('\n\n');
+                rem = uM.rest;
+            }
+        }
+
+        // Strip Saucepan's default "[ User Description ]" / "[ User Persona ]" section (and extract user name for {{user}} restoration)
+        const bracketUserRe = /(?:^|\r?\n)\s*(?:\[\s*User\s+(?:Description|Persona|Info|Profile)\s*\]|#{1,4}\s*User\s+(?:Description|Persona|Info|Profile))\s*\r?\n([\s\S]*?)(?=(?:\r?\n\s*(?:\[[^\]\n]{2,60}\]|#{1,4}\s+\S|<[A-Za-z][^>\n]{1,60}>))|$)/gi;
+        rem = rem.replace(bracketUserRe, (_full, bodyText) => {
+            const cleanedBody = String(bodyText || '').trim();
+            if (cleanedBody) {
+                userPersonaRaw = [userPersonaRaw, cleanedBody].filter(Boolean).join('\n\n');
+            }
+            return '\n';
+        });
+
+        for (const re of [
+            /<system_prompt>([\s\S]*?)<\/system_prompt>/i,
+            /<system_instructions>([\s\S]*?)<\/system_instructions>/i,
+            /<instructions>([\s\S]*?)<\/instructions>/i,
+        ]) {
+            const spM = extractTag(rem, re);
+            if (spM.matched) {
+                explicitSysPrompt = [explicitSysPrompt, spM.matched[1].trim()].filter(Boolean).join('\n\n');
+                rem = spM.rest;
+            }
+        }
+
+        const cleaned = rem.replace(/\n{3,}/g, '\n\n').trim();
+        if (cleaned) cleanedLeadingBlocks.push(cleaned);
+    }
+
+    // Detect user persona name so we can restore {{user}} placeholders cleanly
+    let detectedUserName = '';
+    if (userPersonaRaw) {
+        const lines = userPersonaRaw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        for (const line of lines) {
+            const nm = line.match(/^Name\s*:\s*([^\n,;]{2,40})/i);
+            if (nm) {
+                detectedUserName = nm[1].trim();
+                break;
+            }
+        }
+        if (!detectedUserName && lines[0] && lines[0].length >= 2 && lines[0].length <= 32 && !lines[0].includes(' ')) {
+            detectedUserName = lines[0];
+        }
+    }
+    if (!detectedUserName) {
+        const lastUser = [...msgs].reverse().find(m => m && m.role === 'user' && typeof m.content === 'string');
+        if (lastUser) {
+            const pm = lastUser.content.match(/^([^\n:]{2,40}):\s+/);
+            if (pm) detectedUserName = pm[1].trim();
+        }
+    }
+
+    const STOP_NAMES = new Set(['the', 'and', 'you', 'your', 'user', 'name', 'char', 'this', 'that', 'with', 'from', 'they', 'them', 'she', 'her', 'his', 'him']);
+    const normalizeUser = (text) => {
+        if (!text || !detectedUserName || detectedUserName.length < 2) return text;
+        if (STOP_NAMES.has(detectedUserName.toLowerCase())) return text;
+        const re = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExpLit(detectedUserName)}(?![A-Za-z0-9_])`, 'gi');
+        return text.replace(re, '{{user}}');
+    };
+
+    // Determine description vs system_prompt without losing a single line of prompt data
+    let description = '';
+    let extraSys = '';
+    if (persona) {
+        description = persona;
+        extraSys = [explicitSysPrompt, ...cleanedLeadingBlocks].filter(Boolean).join('\n\n').trim();
+    } else if (cleanedLeadingBlocks.length >= 2) {
+        // Saucepan often sends a platform/roleplay system prompt as system[0] and companion definition in system[1..]
+        const firstBlock = cleanedLeadingBlocks[0];
+        const restBlocks = cleanedLeadingBlocks.slice(1).join('\n\n').trim();
+        if (restBlocks.length >= 40) {
+            description = restBlocks;
+            extraSys = [explicitSysPrompt, firstBlock].filter(Boolean).join('\n\n').trim();
+        } else {
+            description = cleanedLeadingBlocks.join('\n\n').trim();
+            extraSys = explicitSysPrompt;
+        }
+    } else {
+        description = cleanedLeadingBlocks.join('\n\n').trim();
+        extraSys = explicitSysPrompt;
+    }
+
+    // Also include site-scraped description if captured description is somehow empty
+    const siteDesc = String(meta?.description_plain || '').trim();
+    if (!description && siteDesc) {
+        description = siteDesc;
+    }
+
+    // Append site-scraped system prompt note if provided and not already present
+    const siteSysPrompt = String(meta?.system_prompt || '').trim();
+    if (siteSysPrompt && !extraSys.includes(siteSysPrompt)) {
+        extraSys = [extraSys, siteSysPrompt].filter(Boolean).join('\n\n').trim();
+    }
+
+    description = normalizeUser(description);
+    personality = normalizeUser(personality);
+    scenario = normalizeUser(scenario);
+    examples = normalizeUser(examples);
+    extraSys = normalizeUser(extraSys);
+    const postHistory = normalizeUser(trailingRaw);
+    const greeting = normalizeUser(assistantRaw);
+
+    const finalName = charName || 'Saucepan Companion';
+    const creatorNotes = siteDesc
+        ? siteDesc.slice(0, 6000)
+        : 'Imported from Saucepan.ai via ezimport.';
+    const tags = Array.isArray(meta?.topics) && meta.topics.length ? meta.topics : ['Saucepan.ai'];
+    const alternateGreetings = Array.isArray(meta?.alternate_greetings) ? meta.alternate_greetings : [];
+
+    const card = buildV2Card({
+        name: finalName,
+        description,
+        personality,
+        scenario,
+        first_mes: greeting || `*${finalName} turns toward you.* "Hello, {{user}}."`,
+        mes_example: examples,
+        system_prompt: extraSys,
+        post_history_instructions: postHistory,
+        creator_notes: creatorNotes,
+        creator: meta?.creator || 'Saucepan.ai',
+        alternate_greetings: alternateGreetings,
+        tags,
+        source: 'saucepan-capture',
+        source_url: meta?.saucepan_url || '',
+    });
+
+    return {
+        isPing: false,
+        charName: finalName,
+        detectedUserName,
+        persona: description,
+        personality,
+        scenario,
+        examples,
+        greeting,
+        extraSys,
+        postHistory,
         card,
     };
 }

@@ -10,8 +10,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 
-import { parseJanitorUrl } from './lib/parser.mjs';
-import { JANNY_TAGS, browsePublicChars, fetchFullCard, fetchAvatarSafe, lookupJannyByUuid } from './lib/sources.mjs';
+import { parseJanitorUrl, parseSaucepanUrl } from './lib/parser.mjs';
+import { JANNY_TAGS, browsePublicChars, fetchFullCard, fetchAvatarSafe, lookupJannyByUuid, fetchSaucepanPublicMeta, fetchSaucepanCompanionApi } from './lib/sources.mjs';
 import { findCloudflared, getCloudflaredVersion, installCloudflared, createCaptureManager } from './lib/cloudflared.mjs';
 import {
     detectApostate,
@@ -27,11 +27,11 @@ const SESSION_FILE = path.join(__dirname, 'session-info.json');
 export const info = {
     id: 'ezimport',
     name: 'ezimport',
-    description: 'Multi-source AI character discovery, Apostate JanitorAI auto-importer, and cloudflared proxy capture.',
+    description: 'Multi-source AI character discovery, Apostate auto-importer (JanitorAI & Saucepan.ai), and cloudflared proxy capture.',
 };
 
 const captureManager = createCaptureManager({ binDir: BIN_DIR });
-const browserImporter = createBrowserAutoImporter({ profileDir: PROFILE_DIR, sessionFile: SESSION_FILE });
+const browserImporter = createBrowserAutoImporter({ binDir: BIN_DIR, profileDir: PROFILE_DIR, sessionFile: SESSION_FILE });
 
 let installingCloudflared = false;
 let installingBrowser = false;
@@ -170,7 +170,13 @@ export async function init(router) {
 
     router.post('/browse', async (req, res) => {
         try {
-            const data = await browsePublicChars(req.body || {});
+            const payload = { ...(req.body || {}) };
+            const src = payload.source || 'all';
+            if (src === 'all' || src === 'saucepan') {
+                const spTok = await browserImporter.getSaucepanToken({ allowHeadlessRead: src === 'saucepan' && Boolean(payload.query || payload.username) }).catch(() => '');
+                if (spTok) payload._saucepanToken = spTok;
+            }
+            const data = await browsePublicChars(payload);
             res.json(data);
         } catch (err) {
             res.status(502).json({ success: false, error: err.message || 'Could not load public characters' });
@@ -179,10 +185,40 @@ export async function init(router) {
 
     router.post('/fetch-card', async (req, res) => {
         try {
-            const data = await fetchFullCard(req.body || {});
+            const payload = { ...(req.body || {}) };
+            const isSauce = payload.source === 'saucepan' || Boolean(parseSaucepanUrl(payload.url || payload.saucepan_url || ''));
+            if (isSauce) {
+                // Only use already-cached in-memory token so Preview responds instantly (<250ms)!
+                const spTok = await browserImporter.getSaucepanToken({ allowHeadlessRead: false }).catch(() => '');
+                if (spTok) payload._saucepanToken = spTok;
+            }
+            const data = await fetchFullCard(payload);
             res.json({ success: true, ...data });
         } catch (err) {
             res.status(400).json({ success: false, error: err.message || 'Could not fetch character card' });
+        }
+    });
+
+    router.post('/saucepan/preview-details', async (req, res) => {
+        try {
+            const raw = String(req.body?.url || req.body?.saucepan_id || '').trim();
+            if (!raw) return res.status(400).json({ ok: false, error: 'Missing Saucepan companion URL or ID.' });
+            const info = await browserImporter.inspectSaucepanCompanion(raw);
+            if (!info) {
+                return res.json({ ok: false, loggedInRequired: true });
+            }
+            const msgs = Array.isArray(info.startingMessages) ? info.startingMessages : [];
+            res.json({
+                ok: true,
+                description: info.descriptionPlain || '',
+                first_mes: msgs[0] || '',
+                alternate_greetings: msgs.slice(1),
+                tags: info.tags || [],
+                creator: info.creator || '',
+                avatar_url: info.avatarUrl || '',
+            });
+        } catch (err) {
+            res.status(500).json({ ok: false, error: err.message || 'Could not load Saucepan preview details' });
         }
     });
 
@@ -197,27 +233,51 @@ export async function init(router) {
         }
     });
 
-    /* ── JanitorAI Apostate Auto-Importer (No Cloudflared) ──────────── */
+    /* ── JanitorAI & Saucepan.ai Apostate Auto-Importer ─────────────── */
 
     router.post('/browser-import/start', async (req, res) => {
         try {
+            const curSt = browserImporter.getStatus();
+            if (curSt.status === 'running' || curSt.status === 'waiting_login') {
+                return res.status(409).json({ ok: false, error: 'An import or login is already running. Wait for it to finish or click Cancel first.' });
+            }
             const body = req.body || {};
             const url = String(body.url || '').trim();
-            const uInfo = parseJanitorUrl(url);
-            if (!uInfo) {
-                return res.status(400).json({ ok: false, error: 'Please paste a valid JanitorAI character URL (janitorai.com/characters/...).' });
+            const sInfo = parseSaucepanUrl(url);
+            const uInfo = sInfo ? null : parseJanitorUrl(url);
+            if (!sInfo && !uInfo) {
+                return res.status(400).json({ ok: false, error: 'Please paste a valid JanitorAI (janitorai.com/characters/...) or Saucepan.ai (saucepan.ai/companion/...) URL.' });
             }
             const ap = await detectApostate(__dirname);
             if (!ap.ready) {
                 return res.status(400).json({ ok: false, error: 'Apostate browser is not set up yet. Click "Setup Browser" first.' });
             }
+            if (sInfo) {
+                // Instant pre-flight check (~300ms): fail immediately if creator disabled custom providers (Vetted Models Only) instead of waiting!
+                if (sInfo.type === 'companion') {
+                    const spTok = await browserImporter.getSaucepanToken({ allowHeadlessRead: false }).catch(() => '');
+                    const pre = await fetchSaucepanCompanionApi(sInfo.id, spTok).catch(() => null);
+                    const comp = pre?.companion;
+                    const myHandle = String(browserImporter.getStatus()?.sessions?.saucepan?.account?.username || '').replace(/^@/, '').toLowerCase();
+                    const authorHandle = String(comp?.author_handle || '').replace(/^@/, '').toLowerCase();
+                    const isOwnBot = Boolean(myHandle && authorHandle && myHandle === authorHandle);
+                    if (comp && comp.providers_profile && comp.providers_profile !== 'custom_and_vetted' && !comp.open_definition && !isOwnBot) {
+                        const botTitle = comp.display_name || comp.name || 'This companion';
+                        return res.status(400).json({
+                            ok: false,
+                            code: 'saucepan_vetted_only',
+                            error: `Cannot auto-import "${botTitle}" — the creator disabled custom providers on Saucepan.ai (Vetted Models Only).`,
+                        });
+                    }
+                }
+            }
 
             let jannyMeta = body.janny_meta && typeof body.janny_meta === 'object' ? body.janny_meta : null;
-            if (!jannyMeta) {
+            if (!jannyMeta && uInfo) {
                 jannyMeta = await lookupJannyByUuid(uInfo.uuid, uInfo.slug).catch(() => null);
             }
 
-            void browserImporter.startImport({ url, jannyMeta });
+            void browserImporter.startImport({ url, jannyMeta }).catch(() => {});
             res.json({ ok: true, state: browserImporter.getStatus() });
         } catch (err) {
             res.status(500).json({ ok: false, error: err.message || 'Could not start auto-import' });
@@ -228,10 +288,11 @@ export async function init(router) {
         res.json({ ok: true, state: browserImporter.getStatus() });
     });
 
-    router.post('/browser-import/check-session', async (_req, res) => {
+    router.post('/browser-import/check-session', async (req, res) => {
         try {
-            const session = await browserImporter.checkSession();
-            res.json({ ok: true, session, state: browserImporter.getStatus() });
+            const platform = req.body?.platform === 'saucepan' ? 'saucepan' : 'janitor';
+            const session = await browserImporter.checkSession({ platform });
+            res.json({ ok: true, platform, session, state: browserImporter.getStatus() });
         } catch (err) {
             res.status(500).json({ ok: false, error: err.message || 'Session check failed' });
         }
@@ -250,14 +311,15 @@ export async function init(router) {
         }
     });
 
-    router.post('/browser-import/login', async (_req, res) => {
+    router.post('/browser-import/login', async (req, res) => {
         try {
             const ap = await detectApostate(__dirname);
             if (!ap.ready) {
                 return res.status(400).json({ ok: false, error: 'Apostate browser is not set up yet. Click "Setup Browser" first.' });
             }
-            void browserImporter.openLoginWindow();
-            res.json({ ok: true, state: browserImporter.getStatus() });
+            const platform = req.body?.platform === 'saucepan' ? 'saucepan' : 'janitor';
+            void browserImporter.openLoginWindow({ platform });
+            res.json({ ok: true, platform, state: browserImporter.getStatus() });
         } catch (err) {
             res.status(500).json({ ok: false, error: err.message || 'Could not open login window' });
         }
@@ -272,28 +334,39 @@ export async function init(router) {
         }
     });
 
-    /* ── JanitorAI Cloudflared Manual Capture ───────────────────────── */
+    /* ── Manual Cloudflared Capture (JanitorAI & Saucepan.ai) ───────── */
 
     router.post('/capture/start', async (req, res) => {
         try {
             const body = req.body || {};
-            let meta = body.janny_meta && typeof body.janny_meta === 'object' ? body.janny_meta : null;
+            let meta = body.janny_meta && typeof body.janny_meta === 'object' ? body.janny_meta : (body.saucepan_meta && typeof body.saucepan_meta === 'object' ? body.saucepan_meta : null);
             const rawUrl = String(body.url || '').trim();
+            const sInfo = parseSaucepanUrl(rawUrl);
+            let platform = body.platform === 'saucepan' || Boolean(sInfo) ? 'saucepan' : 'janitor';
+
             if (!meta && rawUrl) {
-                const jInfo = parseJanitorUrl(rawUrl);
-                if (jInfo) {
-                    meta = await lookupJannyByUuid(jInfo.uuid, jInfo.slug).catch(() => null);
+                if (sInfo) {
+                    meta = await fetchSaucepanPublicMeta(rawUrl).catch(() => null);
                     if (!meta) {
-                        meta = {
-                            name: jInfo.slug ? jInfo.slug.replace(/\b\w/g, c => c.toUpperCase()) : '',
-                            janitor_url: `https://janitorai.com/characters/${jInfo.uuid}`,
-                        };
+                        meta = { name: body.char_name || '', saucepan_url: rawUrl, topics: ['Saucepan.ai'] };
+                    }
+                } else {
+                    const jInfo = parseJanitorUrl(rawUrl);
+                    if (jInfo) {
+                        meta = await lookupJannyByUuid(jInfo.uuid, jInfo.slug).catch(() => null);
+                        if (!meta) {
+                            meta = {
+                                name: jInfo.slug ? jInfo.slug.replace(/\b\w/g, c => c.toUpperCase()) : '',
+                                janitor_url: `https://janitorai.com/characters/${jInfo.uuid}`,
+                            };
+                        }
                     }
                 }
             }
             const session = await captureManager.start({
                 charName: body.char_name || '',
                 meta,
+                platform,
             });
             res.json({ ok: true, session });
         } catch (err) {

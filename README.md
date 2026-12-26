@@ -1,6 +1,6 @@
 # ezimport for SillyTavern
 
-**ezimport** is an all-in-one SillyTavern UI Extension + Server Plugin for discovering AI characters across multiple public hubs and importing full Character Card V2 definitions directly into SillyTavern — including **silent background auto-import from JanitorAI** (no `cloudflared` required) and **manual `cloudflared` proxy capture**.
+**ezimport** is an all-in-one, **mobile-responsive** SillyTavern UI Extension + Server Plugin for discovering AI characters across multiple public hubs and importing full Character Card V2 definitions directly into SillyTavern — including **silent background auto-import from JanitorAI** (no `cloudflared` required), **background auto-import from Saucepan.ai** (full description, system prompt, scenario, post-history instructions & greeting with automatic `cloudflared` + temporary provider cleanup), and **manual `cloudflared` proxy capture**.
 
 ---
 
@@ -12,26 +12,34 @@
   - Browse, search, filter by creator/tag/sort/shuffle, toggle NSFW, preview full cards, and **1-click Import & Chat** from:
     - **Chub.ai** (with automatic fallback from `api.chub.ai` → `gateway.chub.ai` → HuggingFace mirror if upstream blocks requests)
     - **JanitorAI / JannyAI**
+    - **Saucepan.ai** (live trending/popular/search companion discovery with **`Open Def ⚡`** and **`Importable Only`** filters)
     - **CharaVault**
     - **HuggingFace Mirror** (`raincandy-u/chub-ai-cards`)
-  - Direct URL bar for pasting any Chub.ai or JanitorAI character link.
+  - Direct URL bar for pasting any **Chub.ai**, **JanitorAI**, or **Saucepan.ai** character link.
   - Builds clean **Character Card V2 PNGs** (embedding UTF-8 `chara` metadata + lorebooks + converted high-res avatars) and imports directly via `/api/characters/import`.
-- **JanitorAI Background Auto Import (Apostate Browser — No `cloudflared` Needed)**
+  - **Mobile-Responsive Modal UI:** Adapts seamlessly to phones and tablets (full-screen sheet, scrollable tabs, stacked inputs, 2-column/1-column card grid).
+- **JanitorAI & Saucepan.ai Background Auto Import (Apostate Browser)**
   - Powered by [`@heretic-tech/apostate`](https://github.com/heretic-tech/apostate) (C++-patched Chromium driven by Patchright) with a deterministic OS fingerprint and persistent profile.
   - **Smart Visible/Headless Handoff:**
-    - Runs completely silently in headless mode when your JanitorAI session is active.
+    - Runs completely silently in headless mode when your JanitorAI or Saucepan.ai session is active.
     - Only opens a visible browser window when you need to log in (or complete a verification prompt); once login is detected, cookies are flushed cleanly, the window hides automatically, and the session is verified in headless mode.
-  - **Automated Localhost Proxy Flow:**
-    1. Checks your saved JanitorAI session in headless mode (and displays your logged-in `@username` in the UI).
-    2. Opens the character page and starts a new chat (`Start a new chat` / `Chat with ...`).
-    3. Starts an isolated local capture HTTP server (`http://127.0.0.1:<random_port>/v1/chat/completions`) with Private Network CORS + CDP CSP bypass.
-    4. Configures a temporary proxy (`ezimport-temp`), saves, reloads the chat, sends a message to capture the full hidden Persona, Scenario, Example Dialogs, and First Message (restoring your user persona name to `{{user}}`).
-    5. **Automatically deletes `ezimport-temp`** and restores your previous JanitorAI proxy/provider before closing the browser and importing the character into SillyTavern.
+  - **JanitorAI Localhost Flow (with Automatic Tunnel Fallback):**
+    1. Starts the local capture server (`http://127.0.0.1:<random_port>/v1/chat/completions`) **in parallel** with headless Apostate startup & session check (shows **`Account Ready`** without exposing usernames).
+    2. Opens the character page and starts a brand-new chat (`Start a new chat` / `Chat with ...`).
+    3. Configures temporary proxy `ezimport-temp` pointing to `127.0.0.1` (with Private Network CORS + CDP CSP bypass), saves, reloads, and sends a message to capture Persona, Scenario, Example Dialogs, System Prompt, and First Message (restoring your user persona name to `{{user}}`).
+    4. If `127.0.0.1` localhost capture is blocked or times out, **automatically falls back to a temporary HTTPS tunnel (`cloudflared` → `localhost.run` SSH)**, updates `ezimport-temp`, and completes the capture seamlessly.
+    5. **Automatically deletes `ezimport-temp`**, restores your previous proxy/provider, and stops any fallback tunnel before importing into SillyTavern.
+  - **Saucepan.ai Fast-Path Automated Flow (Parallel Tunnel + Auto-Cleanup):**
+    1. Runs an instant pre-flight check to reject creator-locked (`vetted_only`) companions in under 1 second instead of making you wait.
+    2. Checks your saved Saucepan.ai session **in parallel** with starting the local capture server + temporary HTTPS tunnel (`cloudflared` primary, with automatic zero-install **`localhost.run` SSH fallback** if Cloudflare returns `429 Too Many Requests` or `cloudflared` is missing).
+    3. Uses Saucepan's authenticated REST API fast-path (with automatic Apostate UI fallback) to create temporary provider `ezimport-temp` and a brand-new chat in parallel, trigger a single capture request, and extract the **full description, personality, scenario, system prompt, post-history instructions, creator notes, and first message** (automatically stripping `[ User Description ]` blocks and restoring your persona name to `{{user}}`).
+    4. **Automatically shuts down the temporary tunnel and deletes both `ezimport-temp` and the throwaway chat**, then imports the complete Character Card V2 into SillyTavern.
   - **Live 8-Step Progress UI:** Real-time percentage badge (`0%–100%`), elapsed timer, 8-step visual stepper, timestamped step log, and a global progress bar visible across all tabs.
-- **Manual JanitorAI Proxy Capture (`cloudflared`)**
+- **Manual Import (`cloudflared`) + Interactive Saucepan.ai Slideshow**
   - Built-in **1-click `cloudflared` installer** for machines that don't have `cloudflared` installed (downloads the official GitHub release binary into `plugins/ezimport/bin/` without admin privileges).
-  - Spawns a temporary `trycloudflare.com` quick tunnel + one-time API key (15-minute TTL).
-  - Supports JanitorAI's **Test Model** ping without closing the tunnel; immediately destroys the one-time key and **shuts down `cloudflared` automatically** once the character is captured.
+  - Includes a **"I can't log in — Manual Import"** fallback button on the Auto Import tab if site anti-bot login checks block automated browser sign-in.
+  - Features a **6-step visual Slideshow** replicating the exact Saucepan.ai interface (Providers settings, `Custom (OpenAI-compatible)`, `Add Custom API Provider` with 1-click Copy buttons + `Use URL verbatim` callout, `New chat`, `Select Model` → `API Provider Configs` → `ezimport-temp`, and cleanup) so you can import from your own regular browser.
+  - Spawns a temporary `trycloudflare.com` quick tunnel + one-time API key (15-minute TTL) and **shuts down `cloudflared` automatically** once the character is captured.
 - **Automatic Resource Check & 1-Click Setup**
   - Automatically checks whether **Apostate Browser** and **cloudflared** are ready every time you open `ezimport`, with **Setup Browser** and **1-Click Install Missing** buttons built right into the UI.
 
@@ -98,11 +106,11 @@ The script copies `server-plugin/` to `<SillyTavern>/plugins/ezimport/`, install
 - Click **Import & Chat** to save the character as a V2 PNG card and immediately open a chat in SillyTavern.
 - For JanitorAI cards, click **Auto Import** (or paste any `janitorai.com/characters/...` URL into the top URL bar) to capture the full hidden prompt in the background.
 
-### 2. JanitorAI Auto Import (Apostate Background Mode)
-1. Go to the **JanitorAI Auto Import** tab.
-2. Click **Log in to JanitorAI** (first time only). Sign in on the opened Apostate window — once detected, the window closes automatically and verifies your session in headless mode (displaying your `@username`).
-3. Paste any JanitorAI character URL (that has `proxy allowed`) and click **Auto Import Now**.
-4. Watch the live 8-step progress bar (`0%–100%`). When done, the temporary proxy is automatically removed from JanitorAI and the character is imported into SillyTavern.
+### 2. Auto Import (JanitorAI & Saucepan.ai — Apostate Background Mode)
+1. Go to the **Auto Import (Janitor / Saucepan)** tab.
+2. Click **Log in to JanitorAI** or **Log in to Saucepan** (first time only). Sign in on the opened Apostate window — once detected, the window closes automatically and verifies your session in headless mode (showing **`Account Ready`**).
+3. Paste any JanitorAI character URL (`proxy allowed`) or Saucepan.ai companion URL (`Allow custom providers` enabled) and click **Auto Import Now**.
+4. Watch the live 8-step progress bar (`0%–100%`). When done, the temporary provider (and temporary `cloudflared` tunnel for Saucepan.ai) is automatically cleaned up and the full V2 card (description, system prompt, scenario, post-history instructions, greeting, creator notes, portrait) is imported into SillyTavern.
 
 ### 3. Manual Proxy Capture (`cloudflared`)
 Use this tab if you prefer configuring the proxy manually from an external browser or device:
@@ -163,9 +171,9 @@ SillyTavern-ezimport/
 ## Security & Privacy Notes
 
 - Your JanitorAI browser profile (`plugins/ezimport/apostate-profile/`) stays **100% local** on your machine and is never uploaded anywhere.
-- `session-info.json` caches only public display metadata (username, initials, check timestamp) — never passwords or auth tokens.
+- `session-info.json` caches only non-sensitive login state (`loggedIn`, check timestamp) — never passwords, auth tokens, or personal handles/avatars in the UI.
 - Both localhost capture and `cloudflared` capture generate random **one-time API keys** (`jcap_...`) that are destroyed immediately after capture (or expire after 15 minutes).
-- `ezimport` only imports characters where the creator enabled **`proxy allowed`** on JanitorAI.
+- `ezimport` only imports characters where the creator enabled **`proxy allowed`** on JanitorAI or **`Allow custom providers`** on Saucepan.ai.
 
 ---
 

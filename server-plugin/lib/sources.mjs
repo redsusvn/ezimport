@@ -6,6 +6,7 @@ import {
     stripHtmlPlain,
     slugify,
     parseJanitorUrl,
+    parseSaucepanUrl,
     parseChubUrl,
     buildV2Card,
     normalizeRawCardObject,
@@ -35,6 +36,8 @@ const ALLOWED_AVATAR_HOSTS = [
     'gateway.chub.ai',
     'huggingface.co',
     'cdn-uploads.huggingface.co',
+    'saucepan.ai',
+    'cdn.saucepan.ai',
 ];
 
 async function fetchWithTimeout(url, init = {}, timeoutMs = 12_000) {
@@ -128,10 +131,339 @@ export async function lookupJannyByUuid(uuid, slugHint = '') {
     return null;
 }
 
+function mapSaucepanHit(c, { openDefForced = false } = {}) {
+    const id = String(c?.id || '').toLowerCase();
+    const name = String(c?.display_name || c?.name || 'Saucepan Companion').trim().slice(0, 120);
+    const shortDesc = String(c?.short_description || '').trim();
+    const imgId = c?.image?.id ? String(c.image.id) : '';
+    const avatarUrl = imgId ? `https://saucepan.ai/cdn/${encodeURIComponent(imgId)}/card` : '';
+    const creator = c?.author_handle ? `@${String(c.author_handle).replace(/^@/, '')}` : 'Saucepan.ai';
+    const tags = Array.isArray(c?.tags)
+        ? c.tags.map(t => String(t || '').replace(/_/g, ' ').trim()).filter(Boolean)
+        : [];
+    return {
+        source: 'saucepan',
+        source_label: 'Saucepan.ai',
+        id: 'saucepan:' + id,
+        saucepan_id: id,
+        fullPath: id,
+        name,
+        creator,
+        tagline: shortDesc.slice(0, 160),
+        description_plain: shortDesc,
+        avatar_url: avatarUrl,
+        topics: tags.slice(0, 6),
+        starCount: Number(c?.favorite_count || 0),
+        nTokens: Number(c?.card_token_count || 0),
+        isNsfw: Boolean(c?.sus || c?.very_sus),
+        openDefinition: Boolean(openDefForced || c?.open_definition),
+        providersProfile: String(c?.providers_profile || ''),
+        scenarioCount: Number(c?.scenario_count || 0),
+        lorebookCount: Number(c?.lorebook_count || 0),
+        saucepan_url: `https://saucepan.ai/companion/${id}`,
+    };
+}
+
+const saucepanPolicyCache = new Map();
+
+async function getSaucepanPolicyCached(companionId, authToken = '') {
+    const id = String(companionId || '').toLowerCase();
+    if (!id) return null;
+    const hit = saucepanPolicyCache.get(id);
+    if (hit && Date.now() - hit.ts < 15 * 60_000) return hit;
+    const api = await fetchSaucepanCompanionApi(id, authToken).catch(() => null);
+    const c = api?.companion;
+    if (!c) return null;
+    const entry = {
+        ts: Date.now(),
+        openDefinition: Boolean(c.open_definition),
+        providersProfile: String(c.providers_profile || ''),
+    };
+    if (saucepanPolicyCache.size > 400) {
+        const oldest = saucepanPolicyCache.keys().next().value;
+        if (oldest) saucepanPolicyCache.delete(oldest);
+    }
+    saucepanPolicyCache.set(id, entry);
+    return entry;
+}
+
+async function filterImportableSaucepanItems(items, authToken = '') {
+    const out = [];
+    const batchSize = 8;
+    for (let i = 0; i < items.length; i += batchSize) {
+        const slice = items.slice(i, i + batchSize);
+        const policies = await Promise.all(slice.map(it => getSaucepanPolicyCached(it.saucepan_id, authToken)));
+        slice.forEach((it, idx) => {
+            const p = policies[idx];
+            if (!p) return;
+            if (p.openDefinition || p.providersProfile === 'custom_and_vetted') {
+                out.push({
+                    ...it,
+                    openDefinition: Boolean(it.openDefinition || p.openDefinition),
+                    providersProfile: p.providersProfile,
+                });
+            }
+        });
+    }
+    return out;
+}
+
+async function callSaucepanSearchApi(payload, authToken = '') {
+    const headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'Origin': 'https://saucepan.ai',
+        'Referer': 'https://saucepan.ai/search',
+        'cf-edge-token-8af3': 'e3b0c44298fc1c14',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    };
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const res = await fetchWithTimeout('https://saucepan.ai/api/v1/search', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+    }, 10_000);
+    if (!res.ok) return { ok: false, status: res.status, total: 0, items: [] };
+    const data = await res.json();
+    const list = Array.isArray(data?.companions) ? data.companions : [];
+    return {
+        ok: true,
+        status: res.status,
+        total: Number(data?.total_count || data?.total || list.length),
+        items: list.map(mapSaucepanHit),
+    };
+}
+
+function toSaucepanTagSlug(raw) {
+    return String(raw || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+}
+
+export async function fetchSaucepanSearch({
+    q = '',
+    username = '',
+    tagName = '',
+    nsfw = false,
+    openDefOnly = false,
+    importableOnly = false,
+    sort = 'random',
+    page = 1,
+    pageSize = 36,
+    saucepanToken = '',
+} = {}) {
+    const hasAuth = Boolean(saucepanToken);
+    const orderBy = (sort === 'last_activity_at' && hasAuth)
+        ? 'created'
+        : ((sort === 'star_count' || sort === 'download_count' || sort === 'rating') ? 'popularity' : 'trending');
+    const limit = Math.max(1, Math.min(48, Number(pageSize) || 36));
+    const offset = (Math.max(1, Math.min(50, Number(page) || 1)) - 1) * limit;
+
+    const qClean = String(q || '').trim();
+    const userClean = String(username || '').replace(/^@/, '').trim().toLowerCase();
+    const tagSlug = toSaucepanTagSlug(tagName);
+
+    const basePayload = {
+        sus: Boolean(nsfw),
+        asc: false,
+        order_by: orderBy,
+        cnf_tags: tagSlug ? [[tagSlug]] : [],
+        excluded_tags: [],
+        fandom_tags: [],
+        excluded_fandom_tags: [],
+        match_all_fandom_tags: true,
+        min_portrait_count: 0,
+        min_lorebook_count: 0,
+        has_playbook: false,
+        min_scenario_count: 0,
+        open_definition_only: Boolean(openDefOnly),
+        text_search: hasAuth && qClean ? qClean : null,
+        date_range: null,
+        extra_spicy: nsfw ? null : false,
+        limit,
+        offset,
+    };
+
+    const finalize = async (items, total) => {
+        let out = openDefOnly ? items.map(it => ({ ...it, openDefinition: true })) : items;
+        if (importableOnly && !openDefOnly) {
+            out = await filterImportableSaucepanItems(out, saucepanToken);
+            return { src: 'saucepan', total: out.length, items: out };
+        }
+        return { src: 'saucepan', total, items: out };
+    };
+
+    // 1. Authenticated search: Saucepan natively supports full text_search & order_by=created!
+    if (hasAuth) {
+        if (userClean && !qClean && !openDefOnly) {
+            try {
+                const uRes = await fetchWithTimeout(`https://saucepan.ai/api/v2/users/${encodeURIComponent(userClean)}/companions?limit=${limit}&offset=${offset}`, {
+                    headers: {
+                        'Accept': 'application/json',
+                        'Authorization': `Bearer ${saucepanToken}`,
+                        'cf-edge-token-8af3': 'e3b0c44298fc1c14',
+                        'Origin': 'https://saucepan.ai',
+                    },
+                }, 10_000);
+                if (uRes.ok) {
+                    const uData = await uRes.json();
+                    const list = Array.isArray(uData?.companions) ? uData.companions : (Array.isArray(uData) ? uData : []);
+                    if (list.length > 0) {
+                        return await finalize(list.map(c => mapSaucepanHit(c, { openDefForced: openDefOnly })), list.length);
+                    }
+                }
+            } catch { /* fallback to /api/v1/search */ }
+        }
+        const r = await callSaucepanSearchApi(basePayload, saucepanToken);
+        if (r.ok) {
+            const items = userClean
+                ? r.items.filter(it => it.creator.toLowerCase().includes(userClean))
+                : r.items;
+            return await finalize(items, userClean ? items.length : r.total);
+        }
+    }
+
+    // 2. Guest (unauthenticated) fallback: no keyword & no creator -> direct public browse
+    if (!qClean && !userClean) {
+        const r = await callSaucepanSearchApi({ ...basePayload, text_search: null, order_by: orderBy === 'created' ? 'trending' : orderBy });
+        return await finalize(r.items, r.total);
+    }
+
+    // 3. Guest keyword/creator search: strictly filter results so unrecognized tag slugs NEVER return unrelated trending bots!
+    const guestBase = { ...basePayload, text_search: null, order_by: orderBy === 'created' ? 'trending' : orderBy };
+    const tasks = [];
+    const seenSlugs = new Set();
+    const pushTagQuery = (slug) => {
+        if (!slug || slug.length < 2 || seenSlugs.has(slug)) return;
+        seenSlugs.add(slug);
+        const cnf = tagSlug && tagSlug !== slug ? [[tagSlug], [slug]] : [[slug]];
+        tasks.push(callSaucepanSearchApi({ ...guestBase, cnf_tags: cnf, offset: 0, limit: 48 }));
+    };
+
+    if (qClean) {
+        pushTagQuery(toSaucepanTagSlug(qClean));
+        const words = qClean.split(/\s+/).map(toSaucepanTagSlug).filter(w => w.length >= 3);
+        for (const w of words.slice(0, 2)) pushTagQuery(w);
+    }
+
+    tasks.push(
+        callSaucepanSearchApi({ ...guestBase, order_by: 'trending', offset: 0, limit: 48 }),
+        callSaucepanSearchApi({ ...guestBase, order_by: 'popularity', offset: 0, limit: 48 }),
+        callSaucepanSearchApi({ ...guestBase, order_by: 'trending', offset: 48, limit: 48 }),
+    );
+
+    const settled = await Promise.allSettled(tasks);
+    const byId = new Map();
+    for (const s of settled) {
+        if (s.status !== 'fulfilled' || !s.value) continue;
+        for (const it of s.value.items) {
+            if (!byId.has(it.id)) byId.set(it.id, it);
+        }
+    }
+
+    const qTerms = qClean.toLowerCase().split(/\s+/).filter(Boolean);
+    const matched = [];
+    for (const it of byId.values()) {
+        if (userClean && !it.creator.toLowerCase().includes(userClean)) continue;
+        if (qTerms.length > 0) {
+            const hay = `${it.name} ${it.creator} ${it.description_plain} ${(it.topics || []).join(' ')}`.toLowerCase();
+            if (!qTerms.every(t => hay.includes(t))) continue;
+        }
+        matched.push(it);
+    }
+
+    const qLower = qClean.toLowerCase();
+    matched.sort((a, b) => {
+        const aTitle = qLower && a.name.toLowerCase().includes(qLower) ? 1 : 0;
+        const bTitle = qLower && b.name.toLowerCase().includes(qLower) ? 1 : 0;
+        if (aTitle !== bTitle) return bTitle - aTitle;
+        return (b.starCount || 0) - (a.starCount || 0);
+    });
+
+    return await finalize(matched.slice(offset, offset + limit), matched.length);
+}
+
+export async function fetchSaucepanCompanionApi(companionId, authToken = '') {
+    const id = String(companionId || '').trim();
+    if (!id) return null;
+    const headers = {
+        'Accept': 'application/json',
+        'Origin': 'https://saucepan.ai',
+        'cf-edge-token-8af3': 'e3b0c44298fc1c14',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    };
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    try {
+        const r = await fetchWithTimeout(`https://saucepan.ai/api/v2/companions/${encodeURIComponent(id)}`, { headers }, 10_000);
+        if (!r.ok) return null;
+        const data = await r.json();
+        const c = data?.companion || data;
+        if (!c || !c.id) return null;
+
+        let openDef = null;
+        if (c.open_definition && authToken) {
+            try {
+                const dr = await fetchWithTimeout(`https://saucepan.ai/api/v1/companion/definition?companion_id=${encodeURIComponent(id)}`, { headers }, 10_000);
+                if (dr.ok) openDef = await dr.json();
+            } catch { /* ignore */ }
+        }
+        return { companion: c, openDef };
+    } catch {
+        return null;
+    }
+}
+
+function decodeHtmlEntities(str) {
+    return String(str || '')
+        .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+        .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+}
+
+export async function fetchSaucepanPublicMeta(companionUrl) {
+    const info = parseSaucepanUrl(companionUrl);
+    if (!info || info.type !== 'companion') return null;
+    const url = `https://saucepan.ai/companion/${info.id}`;
+    try {
+        const res = await fetchWithTimeout(url, {
+            headers: {
+                'Accept': 'text/html',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            },
+        }, 8_000);
+        if (!res.ok) return { name: '', saucepan_url: url, avatar_url: '', description_plain: '', topics: ['Saucepan.ai'] };
+        const html = await res.text();
+        const getMeta = (prop) => {
+            const m = html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']+)["']`, 'i'))
+                || html.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${prop}["']`, 'i'));
+            return m ? decodeHtmlEntities(m[1]).trim() : '';
+        };
+        const rawTitle = getMeta('og:title');
+        const name = rawTitle.replace(/\s*\|\s*Saucepan\s*$/i, '').trim();
+        const description_plain = getMeta('og:description');
+        let avatar_url = getMeta('og:image');
+        if (avatar_url && /\/blurredcard$/i.test(avatar_url)) {
+            avatar_url = avatar_url.replace(/\/blurredcard$/i, '/card');
+        }
+        return {
+            name: name || 'Saucepan Companion',
+            creator: 'Saucepan.ai',
+            description_plain,
+            avatar_url,
+            topics: ['Saucepan.ai'],
+            saucepan_url: url,
+        };
+    } catch {
+        return { name: '', saucepan_url: url, avatar_url: '', description_plain: '', topics: ['Saucepan.ai'] };
+    }
+}
+
 export async function browsePublicChars(body = {}) {
     const q = typeof body.query === 'string' ? body.query.trim().slice(0, 120) : '';
     const username = typeof body.username === 'string' ? body.username.trim().slice(0, 80) : '';
-    const source = ['all', 'chub', 'charavault', 'huggingface', 'janitor'].includes(body.source) ? body.source : 'all';
+    const source = ['all', 'chub', 'charavault', 'huggingface', 'janitor', 'saucepan'].includes(body.source) ? body.source : 'all';
     const tagId = body.tag_id ? Number(body.tag_id) : null;
     const tagName = tagId && JANNY_TAGS[tagId] ? JANNY_TAGS[tagId] : '';
     const effectiveQ = q || (source !== 'janitor' && tagName ? tagName : '');
@@ -235,13 +567,18 @@ export async function browsePublicChars(body = {}) {
         return { src: 'huggingface', total: data?.num_rows_total || 6448, items };
     };
 
+    const saucepanToken = typeof body._saucepanToken === 'string' ? body._saucepanToken : '';
+    const openDefOnly = Boolean(body.open_definition_only);
+    const importableOnly = Boolean(body.importable_only);
     const tasks = [];
     if (source === 'all') {
         const cvOff = (doShuffle && !effectiveQ && page === 1) ? Math.floor(Math.random() * 450) : ((page - 1) * 40);
         const hfOff = (doShuffle && !effectiveQ && page === 1) ? Math.floor(Math.random() * 6100) : ((page - 1) * 40);
         const jPg = (doShuffle && !q && !tagId && page === 1) ? (1 + Math.floor(Math.random() * 20)) : page;
-        tasks.push(fetchChub(40, chubBasePage), fetchCv(35, cvOff), fetchHf(35, hfOff));
-        if (!username) tasks.push(fetchJannySearch({ q, tagId, nsfw: body.nsfw === true, sort, page: jPg, hitsPerPage: 40 }));
+        const sPg = (doShuffle && !q && !tagName && !username && !openDefOnly && !importableOnly && page === 1) ? (1 + Math.floor(Math.random() * 5)) : page;
+        tasks.push(fetchChub(35, chubBasePage), fetchCv(30, cvOff), fetchHf(30, hfOff));
+        tasks.push(fetchSaucepanSearch({ q, username, tagName, nsfw: body.nsfw === true, openDefOnly, importableOnly, sort, page: sPg, pageSize: 30, saucepanToken }));
+        if (!username) tasks.push(fetchJannySearch({ q, tagId, nsfw: body.nsfw === true, sort, page: jPg, hitsPerPage: 35 }));
     } else if (source === 'chub') {
         const p1 = (page - 1) * 2 + (doShuffle && !effectiveQ ? 1 + Math.floor(Math.random() * 10) : 1);
         tasks.push(fetchChub(60, p1));
@@ -254,6 +591,9 @@ export async function browsePublicChars(body = {}) {
     } else if (source === 'janitor') {
         const jPg = (doShuffle && !q && !tagId && page === 1) ? (1 + Math.floor(Math.random() * 10)) : page;
         tasks.push(fetchJannySearch({ q, tagId, nsfw: body.nsfw === true, sort, page: jPg, hitsPerPage: 60 }));
+    } else if (source === 'saucepan') {
+        const sPg = (doShuffle && !q && !tagName && !username && !openDefOnly && !importableOnly && page === 1) ? (1 + Math.floor(Math.random() * 5)) : page;
+        tasks.push(fetchSaucepanSearch({ q, username, tagName, nsfw: body.nsfw === true, openDefOnly, importableOnly, sort, page: sPg, pageSize: 48, saucepanToken }));
     }
 
     const settled = await Promise.allSettled(tasks);
@@ -304,17 +644,102 @@ export async function fetchFullCard(body = {}) {
     let fullPath = typeof body.full_path === 'string' ? body.full_path.trim().replace(/^\/+/, '') : '';
 
     if (rawUrl) {
-        const jInfo = parseJanitorUrl(rawUrl);
-        if (jInfo) {
-            src = 'janitor';
-            body = { ...body, janny_id: jInfo.uuid, slug: jInfo.slug };
+        const sInfo = parseSaucepanUrl(rawUrl);
+        if (sInfo) {
+            src = 'saucepan';
+            body = { ...body, saucepan_id: sInfo.id, saucepan_url: rawUrl };
         } else {
-            const cPath = parseChubUrl(rawUrl);
-            if (cPath) {
-                src = 'chub';
-                fullPath = cPath;
+            const jInfo = parseJanitorUrl(rawUrl);
+            if (jInfo) {
+                src = 'janitor';
+                body = { ...body, janny_id: jInfo.uuid, slug: jInfo.slug };
+            } else {
+                const cPath = parseChubUrl(rawUrl);
+                if (cPath) {
+                    src = 'chub';
+                    fullPath = cPath;
+                }
             }
         }
+    }
+
+    if (src === 'saucepan') {
+        let meta = body.saucepan_meta && typeof body.saucepan_meta === 'object' ? body.saucepan_meta : null;
+        const spId = body.saucepan_id || meta?.saucepan_id || parseSaucepanUrl(body.saucepan_url || rawUrl)?.id || '';
+        const spUrl = meta?.saucepan_url || body.saucepan_url || (spId ? `https://saucepan.ai/companion/${spId}` : '');
+        const spToken = typeof body._saucepanToken === 'string' ? body._saucepanToken : '';
+
+        // Fetch Saucepan companion details over fast HTTP API (<250ms) — never block Preview on cold-starting a browser!
+        const apiDetails = spId ? await fetchSaucepanCompanionApi(spId, spToken).catch(() => null) : null;
+        const c = apiDetails?.companion || null;
+        const openDef = apiDetails?.openDef || null;
+
+        if (!meta && !c && spUrl) {
+            meta = await fetchSaucepanPublicMeta(spUrl);
+        }
+
+        const name = String(c?.display_name || c?.name || meta?.name || 'Saucepan Companion').trim().slice(0, 120);
+        const creator = c?.author_handle
+            ? `@${String(c.author_handle).replace(/^@/, '')}`
+            : (meta?.creator || 'Saucepan.ai');
+        const avatarUrl = c?.image?.id
+            ? `https://saucepan.ai/cdn/${encodeURIComponent(c.image.id)}/card`
+            : (meta?.avatar_url || body.avatar_url || '');
+        const tags = Array.isArray(c?.tags) && c.tags.length
+            ? c.tags.map(t => String(t || '').replace(/_/g, ' ').trim()).filter(Boolean)
+            : (Array.isArray(meta?.topics) && meta.topics.length ? meta.topics : ['Saucepan.ai']);
+
+        const apiScenarios = Array.isArray(c?.starting_scenarios) ? c.starting_scenarios.map(s => String(s?.message || '').trim()).filter(Boolean) : [];
+        const allGreetings = apiScenarios.length
+            ? apiScenarios
+            : (Array.isArray(openDef?.starting_scenarios) && openDef.starting_scenarios.length
+                ? openDef.starting_scenarios.map(s => String(s?.message || '').trim()).filter(Boolean)
+                : []);
+
+        const firstMes = allGreetings[0] || `*${name} turns toward you.* "Hello, {{user}}."`;
+        const altGreetings = allGreetings.slice(1);
+
+        const fullBio = String(
+            c?.full_description
+            || c?.short_description
+            || meta?.description_plain
+            || meta?.tagline
+            || ''
+        ).trim();
+
+        const hasOpenDef = Boolean(openDef?.card && String(openDef.card).trim());
+        const description = hasOpenDef
+            ? String(openDef.card).trim()
+            : (fullBio || `Companion from Saucepan.ai (${name}).`);
+
+        const card = buildV2Card({
+            name,
+            description,
+            mes_example: String(openDef?.example_dialogue || '').trim(),
+            system_prompt: [openDef?.advanced_prompt, openDef?.formatting_instructions].filter(Boolean).join('\n\n').trim(),
+            creator_notes: fullBio || `Source: ${spUrl}`,
+            first_mes: firstMes,
+            alternate_greetings: altGreetings,
+            tags,
+            creator,
+            source: hasOpenDef ? 'saucepan-open-definition' : 'saucepan-catalog',
+            source_url: spUrl,
+        });
+
+        const needsBrowserPreview = Boolean(!hasOpenDef && spUrl && (!c?.full_description || allGreetings.length === 0));
+
+        return {
+            card,
+            avatar_url: avatarUrl,
+            is_metadata_only: !hasOpenDef,
+            open_definition: hasOpenDef,
+            needs_browser_preview: needsBrowserPreview,
+            providers_profile: c?.providers_profile || '',
+            scenario_count: Number(c?.scenario_count || meta?.scenarioCount || 0),
+            lorebook_count: Number(c?.lorebook_count || meta?.lorebookCount || 0),
+            saucepan_url: spUrl,
+            saucepan_meta: meta || (c ? mapSaucepanHit(c) : null),
+        };
     }
 
     if (src === 'janitor') {
